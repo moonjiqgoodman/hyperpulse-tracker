@@ -5,7 +5,16 @@ import Image from 'next/image';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
-import { faMicrochip, faUsers, faLink, faClock, faMountain, faTemperatureHigh, faTemperatureLow } from '@fortawesome/free-solid-svg-icons';
+import {
+  faMicrochip,
+  faUsers,
+  faLink,
+  faClock,
+  faMountain,
+  faTemperatureHigh,
+  faTemperatureLow,
+  faTree,
+} from '@fortawesome/free-solid-svg-icons';
 
 interface DeviceLog {
   terminal_id: string;
@@ -27,7 +36,13 @@ interface SidebarProps {
   onCloseMobile: () => void;
 }
 
-export default function Sidebar({ devices, selectedDevice, onSelectDevice, isOpen, onCloseMobile }: SidebarProps) {
+export default function Sidebar({
+  devices,
+  selectedDevice,
+  onSelectDevice,
+  isOpen,
+  onCloseMobile,
+}: SidebarProps) {
   const [filter, setFilter] = useState<'ALL' | 'ONLINE' | 'OFFLINE'>('ALL');
   const [deviceNames, setDeviceNames] = useState<Record<string, string>>({});
   const [, setTick] = useState(0);
@@ -341,6 +356,20 @@ export default function Sidebar({ devices, selectedDevice, onSelectDevice, isOpe
         </div>
 
         <div className="p-3 border-t border-border bg-card/50 flex flex-col gap-1.5 shrink-0">
+          <Link
+            href="/mapping/coord"
+            className={`flex items-center justify-between px-3 py-1.5 rounded-md text-xs font-medium transition-colors border ${
+              pathname === '/mapping/coord'
+                ? 'bg-primary text-primary-foreground border-primary'
+                : 'bg-background text-foreground hover:bg-muted border-border'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <FontAwesomeIcon icon={faTree} className="h-3.5 w-3.5 opacity-80" />
+              <span>Green Area Zone</span>
+            </div>
+          </Link>
+
           <Link
             href="/devices"
             className={`flex items-center justify-between px-3 py-1.5 rounded-md text-xs font-medium transition-colors border ${

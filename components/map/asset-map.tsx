@@ -30,6 +30,17 @@ interface AssetMapProps {
   selectedDevice?: string | null;
   registeredDevices?: any[];
   onDataReset?: () => void;
+  geojsonApiEndpoint?: string;
+}
+
+interface ActivePolygonZone {
+  id: string | number;
+  name: string;
+  category?: string;
+  geojson: any;
+  strokeColor: string;
+  fillColor: string;
+  fillOpacity: number;
 }
 
 const WAYPOINT_COLORS = [
@@ -50,6 +61,77 @@ const MESSAGE_REASONS: Record<number, string> = {
   6: 'Device tampered with',
   7: 'Alert interval elapsed (ongoing alert state)',
 };
+
+function parseJsonSafe(raw: any) {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  return raw;
+}
+
+/**
+ * Extracts outer polygon ring as [lat, lng][] pairs from GeoJSON FeatureCollection / Feature / Polygon
+ */
+function extractPolygonRingLatLng(geojson: any): [number, number][] {
+  const parsed = parseJsonSafe(geojson);
+  if (!parsed) return [];
+
+  let coords: any = null;
+  if (parsed.type === 'FeatureCollection') {
+    const feat = parsed.features?.find(
+      (f: any) =>
+        f?.geometry?.type === 'Polygon' || f?.geometry?.type === 'MultiPolygon'
+    );
+    if (feat?.geometry?.type === 'Polygon') {
+      coords = feat.geometry.coordinates?.[0];
+    } else if (feat?.geometry?.type === 'MultiPolygon') {
+      coords = feat.geometry.coordinates?.[0]?.[0];
+    }
+  } else if (parsed.type === 'Feature') {
+    if (parsed.geometry?.type === 'Polygon') {
+      coords = parsed.geometry.coordinates?.[0];
+    } else if (parsed.geometry?.type === 'MultiPolygon') {
+      coords = parsed.geometry.coordinates?.[0]?.[0];
+    }
+  } else if (parsed.type === 'Polygon') {
+    coords = parsed.coordinates?.[0];
+  } else if (parsed.type === 'MultiPolygon') {
+    coords = parsed.coordinates?.[0]?.[0];
+  }
+
+  if (!Array.isArray(coords) || coords.length < 3) return [];
+
+  return coords
+    .filter((pair: any) => Array.isArray(pair) && pair.length >= 2)
+    .map((pair: any) => [Number(pair[1]), Number(pair[0])] as [number, number])
+    .filter(([lat, lng]) => !isNaN(lat) && !isNaN(lng));
+}
+
+/**
+ * Ray-casting point-in-polygon check (ring in [lat, lng][])
+ */
+function isPointInPolygon(lat: number, lng: number, ring: [number, number][]): boolean {
+  if (isNaN(lat) || isNaN(lng) || !ring || ring.length < 3) return true;
+
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][1]; // lng
+    const yi = ring[i][0]; // lat
+    const xj = ring[j][1]; // lng
+    const yj = ring[j][0]; // lat
+
+    const intersect =
+      yi > lat !== yj > lat &&
+      lng < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-15) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
 
 /**
  * Haversine distance in kilometers between two GPS coordinates
@@ -72,11 +154,18 @@ function formatKm(km: number): string {
   return `${km.toFixed(2)} km`;
 }
 
-export default function AssetMap({ devices = [], selectedDevice, registeredDevices = [], onDataReset }: AssetMapProps) {
+export default function AssetMap({
+  devices = [],
+  selectedDevice,
+  registeredDevices = [],
+  onDataReset,
+  geojsonApiEndpoint = '/api/geojson-layers',
+}: AssetMapProps) {
   const mapRef = useRef<any | null>(null);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapWrapperRef = useRef<HTMLDivElement | null>(null);
   const layerGroupRef = useRef<any | null>(null);
+  const zoneLayerGroupRef = useRef<any | null>(null);
   const markersRef = useRef<{ [key: number]: any }>({});
   const polylineRef = useRef<any | null>(null);
   const animatedPolylineRef = useRef<any | null>(null);
@@ -87,6 +176,7 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
   const [isClient, setIsClient] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isExportingImage, setIsExportingImage] = useState(false);
+  const [activePolygon, setActivePolygon] = useState<ActivePolygonZone | null>(null);
 
   // Date & Time Range Filter States (YYYY-MM-DDTHH:mm in MYT)
   const [startDateTime, setStartDateTime] = useState<string>('');
@@ -107,6 +197,60 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
   useEffect(() => {
     setIsClient(true);
   }, []);
+
+  // Load active polygon from /api/geojson-layers
+  useEffect(() => {
+    if (!geojsonApiEndpoint) return;
+    let cancelled = false;
+
+    fetch(geojsonApiEndpoint)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        const list = Array.isArray(data) ? data : data?.data || [];
+        const visibleList = list.filter(
+          (row: any) => row.is_visible === undefined || Boolean(row.is_visible)
+        );
+        const activeRow =
+          visibleList.find((row: any) => Boolean(row.is_active)) || visibleList[0] || null;
+
+        if (!activeRow) {
+          setActivePolygon(null);
+          return;
+        }
+
+        const parsedGeo = parseJsonSafe(activeRow.geojson_data ?? activeRow.geojson);
+        if (!parsedGeo) {
+          setActivePolygon(null);
+          return;
+        }
+
+        setActivePolygon({
+          id: activeRow.id,
+          name: activeRow.name || 'Active Zone',
+          category: activeRow.category,
+          geojson: parsedGeo,
+          strokeColor: activeRow.stroke_color ?? activeRow.strokeColor ?? '#16a34a',
+          fillColor: activeRow.fill_color ?? activeRow.fillColor ?? '#22c55e',
+          fillOpacity:
+            activeRow.fill_opacity !== undefined
+              ? Number(activeRow.fill_opacity)
+              : activeRow.fillOpacity !== undefined
+              ? Number(activeRow.fillOpacity)
+              : 0.2,
+        });
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [geojsonApiEndpoint]);
+
+  const activePolygonRing = useMemo(() => {
+    if (!activePolygon?.geojson) return [];
+    return extractPolygonRingLatLng(activePolygon.geojson);
+  }, [activePolygon]);
 
   useEffect(() => {
     const timer = setInterval(() => setTick((t) => t + 1), 60000);
@@ -144,13 +288,10 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
   };
 
   const getDeviceName = (terminalId: string) => {
-    const found = registeredDevices.find(d => String(d.terminal_id).trim() === String(terminalId).trim());
+    const found = registeredDevices.find((d) => String(d.terminal_id).trim() === String(terminalId).trim());
     return found ? found.device_name : terminalId;
   };
 
-  /**
-   * Correct Date Normalization for DB strings already stored in MYT (or Unix epoch numbers)
-   */
   const getNormalizedDate = (dateInput: any) => {
     if (dateInput === null || dateInput === undefined || dateInput === '') return new Date(0);
     try {
@@ -178,7 +319,7 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
       }
 
       return new Date(dateStr.replace(' ', 'T') + '+08:00');
-    } catch (e) {
+    } catch {
       return new Date(0);
     }
   };
@@ -216,9 +357,10 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
   };
 
   const getGpsSortTime = (log: any) => {
-    const rawGps = log?.recorded_at !== undefined && log?.recorded_at !== null && log?.recorded_at !== ''
-      ? log.recorded_at
-      : log?.time;
+    const rawGps =
+      log?.recorded_at !== undefined && log?.recorded_at !== null && log?.recorded_at !== ''
+        ? log.recorded_at
+        : log?.time;
     const gpsMs = getNormalizedDate(rawGps).getTime();
     if (!isNaN(gpsMs) && gpsMs > 0) return gpsMs;
     return getNormalizedDate(log?.timestamp_my).getTime();
@@ -240,7 +382,7 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
       if (diffMins < 60) return `${diffMins}m ago`;
       if (diffHours < 24) return `${diffHours}h ago`;
       return `${diffDays}d ago`;
-    } catch (e) {
+    } catch {
       return 'Recent';
     }
   };
@@ -252,17 +394,19 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
       const date = getNormalizedDate(rawTime);
       if (isNaN(date.getTime()) || date.getTime() === 0) return String(rawTime);
 
-      return new Intl.DateTimeFormat('en-GB', {
-        timeZone: 'Asia/Kuala_Lumpur',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: true,
-      }).format(date) + ' (GMT+8)';
-    } catch (e) {
+      return (
+        new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Asia/Kuala_Lumpur',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: true,
+        }).format(date) + ' (GMT+8)'
+      );
+    } catch {
       return String(rawTime);
     }
   };
@@ -274,17 +418,19 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
       const date = getNormalizedDate(targetTime);
       if (isNaN(date.getTime()) || date.getTime() === 0) return targetTime;
 
-      return new Intl.DateTimeFormat('en-GB', {
-        timeZone: 'Asia/Kuala_Lumpur',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: true,
-      }).format(date) + ' (GMT+8)';
-    } catch (e) {
+      return (
+        new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Asia/Kuala_Lumpur',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: true,
+        }).format(date) + ' (GMT+8)'
+      );
+    } catch {
       return targetTime;
     }
   };
@@ -337,7 +483,10 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
         attribution: '&copy; OpenStreetMap contributors',
       }).addTo(map);
 
+      const zoneLayerGroup = L.layerGroup().addTo(map);
       const layerGroup = L.layerGroup().addTo(map);
+
+      zoneLayerGroupRef.current = zoneLayerGroup;
       layerGroupRef.current = layerGroup;
       mapRef.current = map;
 
@@ -353,6 +502,31 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
       }
     };
   }, [isClient]);
+
+  // Render Active Polygon boundary on map
+  useEffect(() => {
+    if (!isClient) return;
+    const zoneGroup = zoneLayerGroupRef.current;
+    if (!zoneGroup) return;
+
+    import('leaflet').then((L) => {
+      zoneGroup.clearLayers();
+      if (!activePolygon?.geojson) return;
+
+      const zoneLayer = L.geoJSON(activePolygon.geojson, {
+        style: () => ({
+          color: activePolygon.strokeColor || '#16a34a',
+          weight: 2.5,
+          opacity: 0.9,
+          dashArray: '6, 4',
+          fillColor: activePolygon.fillColor || '#22c55e',
+          fillOpacity: activePolygon.fillOpacity ?? 0.15,
+        }),
+      }).bindTooltip(`Active Zone: ${activePolygon.name}`, { sticky: true });
+
+      zoneGroup.addLayer(zoneLayer);
+    });
+  }, [activePolygon, isClient]);
 
   const targetTerminal = selectedDevice || (devices.length > 0 ? devices[0]?.terminal_id : null);
 
@@ -373,6 +547,23 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
       return true;
     });
   }, [allTerminalLogs, startDateTime, endDateTime]);
+
+  const outsideFlags = useMemo(() => {
+    if (activePolygonRing.length < 3) {
+      return terminalLogs.map(() => false);
+    }
+    return terminalLogs.map((log: any) => {
+      const lat = parseFloat(log.latitude);
+      const lng = parseFloat(log.longitude);
+      if (isNaN(lat) || isNaN(lng)) return false;
+      return !isPointInPolygon(lat, lng, activePolygonRing);
+    });
+  }, [terminalLogs, activePolygonRing]);
+
+  const outsideCount = useMemo(
+    () => outsideFlags.filter(Boolean).length,
+    [outsideFlags]
+  );
 
   const distanceMetrics = useMemo(() => {
     let cumulative = 0;
@@ -410,9 +601,10 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
     }
     const hours = Number(value);
     if (!isNaN(hours) && hours > 0) {
-      const latestMs = allTerminalLogs.length > 0
-        ? getGpsSortTime(allTerminalLogs[allTerminalLogs.length - 1])
-        : Date.now();
+      const latestMs =
+        allTerminalLogs.length > 0
+          ? getGpsSortTime(allTerminalLogs[allTerminalLogs.length - 1])
+          : Date.now();
       const end = new Date(latestMs);
       const start = new Date(latestMs - hours * 60 * 60 * 1000);
       setStartDateTime(toMytInputValue(start));
@@ -447,7 +639,8 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
       layerGroup.addLayer(dashedPolyline);
       polylineRef.current = dashedPolyline;
 
-      const activeProgressIndices = currentPlaybackIndex !== null ? Math.max(1, currentPlaybackIndex + 1) : terminalLogs.length;
+      const activeProgressIndices =
+        currentPlaybackIndex !== null ? Math.max(1, currentPlaybackIndex + 1) : terminalLogs.length;
       const currentSegmentLatLngs = latLngs.slice(0, activeProgressIndices);
 
       const animatedPolyline = L.polyline(currentSegmentLatLngs, {
@@ -465,20 +658,35 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
         const lng = parseFloat(log.longitude);
         const isLatest = index === terminalLogs.length - 1;
         const waypointNumber = index + 1;
+        const isOutside = Boolean(outsideFlags[index]);
         const distInfo = distanceMetrics[index] || { legKm: 0, cumulativeKm: 0 };
 
-        const markerColor = isLatest ? '#16a34a' : WAYPOINT_COLORS[index % WAYPOINT_COLORS.length];
+        const markerColor = isOutside
+          ? '#ef4444'
+          : isLatest
+          ? '#16a34a'
+          : WAYPOINT_COLORS[index % WAYPOINT_COLORS.length];
         const deviceName = getDeviceName(log.terminal_id);
 
         const gpsTime = formatGpsTimeToMalaysia12Hour(log);
         const batteryInfo = getBatteryStats(log.battery_voltage);
         const elevationStr = log.elevation !== null && log.elevation !== undefined ? `${log.elevation} m` : 'N/A';
         const tempStr = log.temperature !== null && log.temperature !== undefined ? `${log.temperature} °C` : 'N/A';
-        const reasonDesc = log.reason !== undefined && MESSAGE_REASONS[Number(log.reason)] ? `(${MESSAGE_REASONS[Number(log.reason)]})` : '';
+        const reasonDesc =
+          log.reason !== undefined && MESSAGE_REASONS[Number(log.reason)]
+            ? `(${MESSAGE_REASONS[Number(log.reason)]})`
+            : '';
         const latLngStr = `${lat.toFixed(6)}, ${lng.toFixed(6)}`;
         const copyTextVal = `${latLngStr}, ${gpsTime}`;
         const copyKeyId = `waypoint-${waypointNumber}`;
         const isCopied = copiedKey === copyKeyId;
+
+        const zoneStatusHtml =
+          activePolygonRing.length >= 3
+            ? isOutside
+              ? `<span style="color: #dc2626; font-weight: 700;">Outside (${activePolygon?.name || 'Active Zone'})</span>`
+              : `<span style="color: #16a34a; font-weight: 700;">Inside (${activePolygon?.name || 'Active Zone'})</span>`
+            : `<span style="color: #6b7280;">No active zone</span>`;
 
         const legDistanceText =
           index === 0
@@ -499,6 +707,10 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
               <tr>
                 <td style="padding: 2px 0; color: #6b7280; width: 38%;">Device:</td>
                 <td style="padding: 2px 0; font-weight: 600;">${deviceName}</td>
+              </tr>
+              <tr>
+                <td style="padding: 2px 0; color: #6b7280;">Zone Status:</td>
+                <td style="padding: 2px 0;">${zoneStatusHtml}</td>
               </tr>
               <tr>
                 <td style="padding: 2px 0; color: #6b7280;">Battery:</td>
@@ -555,24 +767,42 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
           }
         }, 50);
 
+        // Red circle notification around the waypoint number if outside active polygon
         const customIcon = L.divIcon({
           className: 'custom-waypoint-badge',
           html: `
-            <div style="
-              background-color: ${markerColor};
-              color: white;
-              width: 28px;
-              height: 28px;
-              border-radius: 50%;
-              display: flex;
-              align-items: center;
-              justify-content: center;
-              font-weight: bold;
-              font-size: 12px;
-              box-shadow: 0 3px 6px rgba(0,0,0,0.3);
-              border: 2px solid white;
-            ">
-              ${waypointNumber}
+            <div style="position: relative; width: 28px; height: 28px;">
+              ${
+                isOutside
+                  ? `<span style="
+                      position: absolute;
+                      inset: -5px;
+                      border-radius: 50%;
+                      border: 2.5px solid #ef4444;
+                      background-color: rgba(239, 68, 68, 0.22);
+                      box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.35);
+                      pointer-events: none;
+                    "></span>`
+                  : ''
+              }
+              <div style="
+                background-color: ${markerColor};
+                color: white;
+                width: 28px;
+                height: 28px;
+                border-radius: 50%;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                font-weight: bold;
+                font-size: 12px;
+                box-shadow: 0 3px 6px rgba(0,0,0,0.3);
+                border: 2px solid white;
+                position: relative;
+                z-index: 1;
+              ">
+                ${waypointNumber}
+              </div>
             </div>
           `,
           iconSize: [28, 28],
@@ -599,7 +829,19 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
         hasFittedBoundsRef.current = true;
       }
     });
-  }, [devices, selectedDevice, registeredDevices, isClient, copiedKey, currentPlaybackIndex, terminalLogs, distanceMetrics]);
+  }, [
+    devices,
+    selectedDevice,
+    registeredDevices,
+    isClient,
+    copiedKey,
+    currentPlaybackIndex,
+    terminalLogs,
+    distanceMetrics,
+    outsideFlags,
+    activePolygon,
+    activePolygonRing.length,
+  ]);
 
   useEffect(() => {
     if (!isPlaying || terminalLogs.length === 0) {
@@ -762,10 +1004,27 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
         }
       }
 
+      if (activePolygonRing.length >= 3) {
+        ctx.save();
+        ctx.beginPath();
+        activePolygonRing.forEach(([lat, lng], idx) => {
+          const pt = map.latLngToContainerPoint([lat, lng]);
+          if (idx === 0) ctx.moveTo(pt.x, pt.y);
+          else ctx.lineTo(pt.x, pt.y);
+        });
+        ctx.closePath();
+        ctx.strokeStyle = activePolygon?.strokeColor || '#16a34a';
+        ctx.lineWidth = 2.5;
+        ctx.fillStyle = 'rgba(34, 197, 94, 0.15)';
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+
       if (terminalLogs.length > 0) {
-        const points = terminalLogs.map((log: any) => {
+        const points = terminalLogs.map((log: any, idx: number) => {
           const pt = map.latLngToContainerPoint([parseFloat(log.latitude), parseFloat(log.longitude)]);
-          return { x: pt.x, y: pt.y, log };
+          return { x: pt.x, y: pt.y, log, isOutside: Boolean(outsideFlags[idx]) };
         });
 
         ctx.save();
@@ -782,7 +1041,21 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
 
         points.forEach((p, idx) => {
           const isLatest = idx === points.length - 1;
-          const badgeColor = isLatest ? '#16a34a' : WAYPOINT_COLORS[idx % WAYPOINT_COLORS.length];
+          const badgeColor = p.isOutside
+            ? '#ef4444'
+            : isLatest
+            ? '#16a34a'
+            : WAYPOINT_COLORS[idx % WAYPOINT_COLORS.length];
+
+          if (p.isOutside) {
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 18, 0, Math.PI * 2);
+            ctx.strokeStyle = '#ef4444';
+            ctx.lineWidth = 2.5;
+            ctx.fillStyle = 'rgba(239, 68, 68, 0.22)';
+            ctx.fill();
+            ctx.stroke();
+          }
 
           ctx.beginPath();
           ctx.arc(p.x, p.y, 13, 0, Math.PI * 2);
@@ -852,6 +1125,7 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
       'Waypoint #',
       'Device Name',
       'Terminal ID',
+      'Zone Status',
       'Latitude',
       'Longitude',
       'Leg Distance (km)',
@@ -862,13 +1136,19 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
       'GPS Time (Transmit)',
       'Received Time (Server)',
       'Gap (Hours)',
-      'Address'
+      'Address',
     ];
 
     const rows = terminalLogs.map((log: any, idx: number) => {
       const devName = getDeviceName(log.terminal_id);
       const lat = log.latitude;
       const lng = log.longitude;
+      const zoneStatus =
+        activePolygonRing.length < 3
+          ? 'No Active Zone'
+          : outsideFlags[idx]
+          ? 'Outside Active Zone'
+          : 'Inside Active Zone';
       const dist = distanceMetrics[idx] || { legKm: 0, cumulativeKm: 0 };
       const elevation = log.elevation !== null && log.elevation !== undefined ? log.elevation : 'N/A';
       const temperature = log.temperature !== null && log.temperature !== undefined ? log.temperature : 'N/A';
@@ -889,7 +1169,7 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
             gapHours = (diffMs / (1000 * 60 * 60)).toFixed(2);
           }
         }
-      } catch (e) {
+      } catch {
         gapHours = 'N/A';
       }
 
@@ -899,6 +1179,7 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
         idx + 1,
         `"${devName}"`,
         `"${log.terminal_id}"`,
+        `"${zoneStatus}"`,
         lat,
         lng,
         dist.legKm.toFixed(2),
@@ -909,7 +1190,7 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
         `"${gpsTime}"`,
         `"${receivedTime}"`,
         gapHours,
-        addr
+        addr,
       ].join(',');
     });
 
@@ -965,8 +1246,18 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
 
       <div className="bg-card border border-border p-3 rounded-xl shadow-xs space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-muted-foreground px-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span>Waypoint:</span>
+            {activePolygon && (
+              <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                Zone: {activePolygon.name}
+              </span>
+            )}
+            {outsideCount > 0 && (
+              <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-red-500/15 text-red-400 border border-red-500/40">
+                {outsideCount} Outside
+              </span>
+            )}
             {allTerminalLogs.length > 0 && (
               <div className="flex items-center gap-1.5 ml-1">
                 <button
@@ -1024,7 +1315,12 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
         <div className="no-scrollbar flex flex-row items-center overflow-x-auto py-2 px-1 gap-2 whitespace-nowrap">
           {terminalLogs.map((log: any, idx: number) => {
             const isLast = idx === terminalLogs.length - 1;
-            const color = isLast ? '#16a34a' : WAYPOINT_COLORS[idx % WAYPOINT_COLORS.length];
+            const isOutside = Boolean(outsideFlags[idx]);
+            const color = isOutside
+              ? '#ef4444'
+              : isLast
+              ? '#16a34a'
+              : WAYPOINT_COLORS[idx % WAYPOINT_COLORS.length];
             const waypointNum = idx + 1;
             const isHighlighted = currentPlaybackIndex === idx;
             const legKm = distanceMetrics[idx]?.legKm ?? 0;
@@ -1053,27 +1349,39 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
                 <button
                   onClick={() => handleZoomToWaypoint(waypointNum, parseFloat(log.latitude), parseFloat(log.longitude))}
                   className={`group flex items-center gap-2.5 border px-3 py-1.5 rounded-lg transition-all cursor-pointer shadow-2xs shrink-0 ${
-                    isHighlighted
+                    isOutside
+                      ? 'bg-red-500/10 border-red-500/50 hover:bg-red-500/15'
+                      : isHighlighted
                       ? 'bg-primary/10 border-primary ring-2 ring-primary/30'
                       : 'bg-background hover:bg-muted/80 border-border'
                   }`}
-                  title={`Focus on Waypoint #${waypointNum}\n${distanceTitle}\nGPS Time: ${gpsTimeMyt}\nTransmitted: ${fullTransmitMyt}`}
+                  title={`Focus on Waypoint #${waypointNum}${isOutside ? ' (Outside Active Zone)' : ''}\n${distanceTitle}\nGPS Time: ${gpsTimeMyt}\nTransmitted: ${fullTransmitMyt}`}
                 >
-                  <span
-                    className="h-6 w-6 rounded-full text-white flex items-center justify-center font-bold text-xs shadow-xs shrink-0"
-                    style={{ backgroundColor: color }}
-                  >
-                    {waypointNum}
+                  <span className="relative h-6 w-6 flex items-center justify-center shrink-0">
+                    {isOutside && (
+                      <span className="absolute -inset-1 rounded-full border-2 border-red-500 bg-red-500/20 pointer-events-none" />
+                    )}
+                    <span
+                      className="relative h-6 w-6 rounded-full text-white flex items-center justify-center font-bold text-xs shadow-xs"
+                      style={{ backgroundColor: color }}
+                    >
+                      {waypointNum}
+                    </span>
                   </span>
                   <div className="text-left font-mono">
-                    <div className="text-xs font-bold text-foreground group-hover:text-primary transition-colors">
-                      {isLast ? 'Latest' : `Step ${waypointNum}`}
+                    <div className="text-xs font-bold text-foreground group-hover:text-primary transition-colors flex items-center gap-1.5">
+                      <span>{isLast ? 'Latest' : `Step ${waypointNum}`}</span>
+                      {isOutside && (
+                        <span className="text-[9px] px-1.5 py-0.2 rounded-full bg-red-500 text-white font-semibold">
+                          OUT
+                        </span>
+                      )}
                     </div>
                     <div className="text-[10px] text-muted-foreground flex items-center gap-1.5">
                       <span>{transmitTimeAgo}</span>
                       {idx > 0 && (
                         <span className="text-amber-400 font-semibold">
-                          • +{formatKm(legKm)}
+                          +{formatKm(legKm)}
                         </span>
                       )}
                     </div>
@@ -1097,7 +1405,6 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
           style={{ height: isFullscreen ? '100vh' : '450px', minHeight: '400px' }}
         />
 
-        {/* Floating Transparent Filter Bar Above Map */}
         {allTerminalLogs.length > 0 && (
           <div className="absolute top-3 left-3 z-[20] max-w-[calc(100%-240px)] flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-950/60 hover:bg-slate-950/75 text-white border border-white/15 backdrop-blur-md shadow-lg text-xs transition-colors">
             <span className="font-mono text-[11px] font-semibold text-white">
@@ -1233,6 +1540,11 @@ export default function AssetMap({ devices = [], selectedDevice, registeredDevic
               {terminalLogs.length > 1 && (
                 <span className="ml-2 text-amber-400 font-semibold">
                   (+{formatKm(latestDistanceInfo.legKm)} from #{terminalLogs.length - 1})
+                </span>
+              )}
+              {outsideFlags[terminalLogs.length - 1] && (
+                <span className="ml-2 inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-red-500/20 text-red-400 border border-red-500/40">
+                  Outside Active Zone
                 </span>
               )}
             </div>
