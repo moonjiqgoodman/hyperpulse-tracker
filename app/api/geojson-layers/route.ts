@@ -37,11 +37,12 @@ export async function GET() {
          fill_color,
          fill_opacity,
          is_visible,
+         is_active,
          created_at,
          updated_at
        FROM geojson_polygons
        WHERE is_visible = 1
-       ORDER BY id DESC`
+       ORDER BY is_active DESC, id DESC`
     );
 
     return NextResponse.json(rows, { status: 200 });
@@ -55,19 +56,23 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const pool = getPool();
+  const conn = await pool.getConnection();
+
   try {
     const body = await req.json();
     const name = String(body?.name || '').trim();
-    const category = String(body?.category || 'zone').trim();
+    const category = String(body?.category || 'green-area').trim();
     const description = body?.description ? String(body.description).trim() : null;
     const points = Array.isArray(body?.points) ? body.points : [];
     const geojson = body?.geojson;
-    const strokeColor = String(body?.stroke_color || '#2563eb').trim();
-    const fillColor = String(body?.fill_color || '#3b82f6').trim();
+    const strokeColor = String(body?.stroke_color || '#16a34a').trim();
+    const fillColor = String(body?.fill_color || '#22c55e').trim();
     const fillOpacity =
       body?.fill_opacity !== undefined && !isNaN(Number(body.fill_opacity))
         ? Math.max(0, Math.min(1, Number(body.fill_opacity)))
         : 0.25;
+    const makeActive = body?.is_active === undefined ? true : Boolean(body.is_active);
 
     if (!name || points.length < 3 || !geojson) {
       return NextResponse.json(
@@ -76,11 +81,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const pool = getPool();
-    const [result]: any = await pool.query(
+    await conn.beginTransaction();
+
+    if (makeActive) {
+      await conn.query('UPDATE geojson_polygons SET is_active = 0');
+    }
+
+    const [result]: any = await conn.query(
       `INSERT INTO geojson_polygons
-         (name, category, description, coordinates_json, geojson_data, stroke_color, fill_color, fill_opacity, is_visible)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+         (name, category, description, coordinates_json, geojson_data, stroke_color, fill_color, fill_opacity, is_visible, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
       [
         name,
         category,
@@ -90,8 +100,11 @@ export async function POST(req: NextRequest) {
         strokeColor,
         fillColor,
         fillOpacity,
+        makeActive ? 1 : 0,
       ]
     );
+
+    await conn.commit();
 
     return NextResponse.json(
       {
@@ -105,15 +118,19 @@ export async function POST(req: NextRequest) {
         fill_color: fillColor,
         fill_opacity: fillOpacity,
         is_visible: 1,
+        is_active: makeActive ? 1 : 0,
       },
       { status: 201 }
     );
   } catch (error) {
+    await conn.rollback().catch(() => {});
     console.error('POST /api/geojson-layers error:', error);
     return NextResponse.json(
       { error: 'Failed to save polygon record' },
       { status: 500 }
     );
+  } finally {
+    conn.release();
   }
 }
 
@@ -126,11 +143,10 @@ export async function PUT(req: NextRequest) {
     const rawId = body?.id;
     const id = Number(rawId);
 
-    if (rawId === undefined || rawId === null || rawId === '' || Number.isNaN(id)) {
+    if (rawId === undefined || rawId === null || rawId === '' || Number.isNaN(id) || id <= 0) {
       return NextResponse.json({ error: 'Valid Polygon ID is required.' }, { status: 400 });
     }
 
-    // Set Active only mode
     if (body?.set_active === true) {
       await conn.beginTransaction();
       await conn.query('UPDATE geojson_polygons SET is_active = 0');
@@ -205,6 +221,63 @@ export async function PUT(req: NextRequest) {
     console.error('PUT /api/geojson-layers error:', error);
     return NextResponse.json(
       { error: 'Failed to update polygon record' },
+      { status: 500 }
+    );
+  } finally {
+    conn.release();
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  const pool = getPool();
+  const conn = await pool.getConnection();
+
+  try {
+    const queryId = req.nextUrl.searchParams.get('id');
+    let rawId = queryId;
+
+    if (!rawId) {
+      const body = await req.json().catch(() => ({}));
+      rawId = body?.id;
+    }
+
+    const id = Number(rawId);
+    if (rawId === undefined || rawId === null || rawId === '' || Number.isNaN(id) || id <= 0) {
+      return NextResponse.json({ error: 'Valid Polygon ID is required.' }, { status: 400 });
+    }
+
+    await conn.beginTransaction();
+
+    const [rows]: any = await conn.query(
+      'SELECT id, is_active FROM geojson_polygons WHERE id = ?',
+      [id]
+    );
+    if (!Array.isArray(rows) || rows.length === 0) {
+      await conn.rollback();
+      return NextResponse.json({ error: 'Polygon not found.' }, { status: 404 });
+    }
+
+    const wasActive = Boolean(rows[0].is_active);
+    await conn.query('DELETE FROM geojson_polygons WHERE id = ?', [id]);
+
+    if (wasActive) {
+      await conn.query(
+        `UPDATE geojson_polygons p1
+         JOIN (
+           SELECT id FROM geojson_polygons WHERE is_visible = 1 ORDER BY id DESC LIMIT 1
+         ) p2 ON p1.id = p2.id
+         SET p1.is_active = 1`
+      );
+    }
+
+    await conn.commit();
+
+    return NextResponse.json({ success: true, id }, { status: 200 });
+  } catch (error) {
+    await conn.rollback().catch(() => {});
+    console.error('DELETE /api/geojson-layers error:', error);
+    return NextResponse.json(
+      { error: 'Failed to delete polygon record' },
       { status: 500 }
     );
   } finally {
