@@ -171,6 +171,22 @@ export default function AssetMap({
   const animatedPolylineRef = useRef<any | null>(null);
   const hasFittedBoundsRef = useRef(false);
   const prevSelectedDeviceRef = useRef(selectedDevice);
+  const lastAlarmStateRef = useRef<Record<string, boolean>>({});
+
+  // Horizontal waypoint bar drag-to-scroll refs
+  const waypointBarRef = useRef<HTMLDivElement | null>(null);
+  const dragStateRef = useRef<{
+    isDown: boolean;
+    startX: number;
+    startScrollLeft: number;
+    moved: boolean;
+  }>({
+    isDown: false,
+    startX: 0,
+    startScrollLeft: 0,
+    moved: false,
+  });
+  const [isDraggingBar, setIsDraggingBar] = useState(false);
 
   const [, setTick] = useState(0);
   const [isClient, setIsClient] = useState(false);
@@ -278,6 +294,46 @@ export default function AssetMap({
     if (playbackTimerRef.current) clearInterval(playbackTimerRef.current);
     if (popupTimeoutRef.current) clearTimeout(popupTimeoutRef.current);
   }
+
+  // Drag-to-scroll handlers for the horizontal waypoint bar
+  const handleBarMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const bar = waypointBarRef.current;
+    if (!bar) return;
+
+    dragStateRef.current = {
+      isDown: true,
+      startX: e.pageX - bar.offsetLeft,
+      startScrollLeft: bar.scrollLeft,
+      moved: false,
+    };
+    setIsDraggingBar(true);
+  };
+
+  const handleBarMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!dragStateRef.current.isDown) return;
+    const bar = waypointBarRef.current;
+    if (!bar) return;
+
+    const x = e.pageX - bar.offsetLeft;
+    const deltaX = x - dragStateRef.current.startX;
+    if (Math.abs(deltaX) > 5) {
+      dragStateRef.current.moved = true;
+    }
+    if (dragStateRef.current.moved) {
+      e.preventDefault();
+      bar.scrollLeft = dragStateRef.current.startScrollLeft - deltaX * 1.2;
+    }
+  };
+
+  const endBarDrag = () => {
+    if (!dragStateRef.current.isDown) return;
+    dragStateRef.current.isDown = false;
+    setIsDraggingBar(false);
+    setTimeout(() => {
+      dragStateRef.current.moved = false;
+    }, 0);
+  };
 
   const handleCopyText = (text: string, key: string) => {
     navigator.clipboard.writeText(text);
@@ -560,6 +616,35 @@ export default function AssetMap({
     });
   }, [terminalLogs, activePolygonRing]);
 
+  // Publish MQTT alarm payload when the latest coordinate transitions outside/inside the active zone
+  useEffect(() => {
+    if (!targetTerminal || activePolygonRing.length < 3 || terminalLogs.length === 0) return;
+
+    const latestIdx = terminalLogs.length - 1;
+    const isLatestOutside = Boolean(outsideFlags[latestIdx]);
+    const key = String(targetTerminal).trim();
+    const prevState = lastAlarmStateRef.current[key];
+
+    if (prevState === isLatestOutside) return;
+    if (prevState === undefined && !isLatestOutside) {
+      lastAlarmStateRef.current[key] = false;
+      return;
+    }
+
+    lastAlarmStateRef.current[key] = isLatestOutside;
+
+    fetch('/api/mqtt/publish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        terminal_id: key,
+        payload: { Alarm: isLatestOutside },
+      }),
+    }).catch((err) => {
+      console.error('Failed to trigger geofence MQTT alarm:', err);
+    });
+  }, [targetTerminal, activePolygonRing.length, terminalLogs.length, outsideFlags]);
+
   const outsideCount = useMemo(
     () => outsideFlags.filter(Boolean).length,
     [outsideFlags]
@@ -767,11 +852,10 @@ export default function AssetMap({
           }
         }, 50);
 
-        // Red circle notification around the waypoint number if outside active polygon
         const customIcon = L.divIcon({
-          className: 'custom-waypoint-badge',
+          className: 'custom-waypoint-badge waypoint-draggable-cursor',
           html: `
-            <div style="position: relative; width: 28px; height: 28px;">
+            <div class="waypoint-draggable-cursor" style="position: relative; width: 28px; height: 28px;">
               ${
                 isOutside
                   ? `<span style="
@@ -1242,6 +1326,31 @@ export default function AssetMap({
           -ms-overflow-style: none;
           scrollbar-width: none;
         }
+        .waypoint-scroll-bar {
+          cursor: grab;
+          user-select: none;
+          -webkit-user-select: none;
+        }
+        .waypoint-scroll-bar.is-dragging {
+          cursor: grabbing;
+        }
+        .waypoint-item {
+          cursor: grab;
+        }
+        .waypoint-item:hover {
+          cursor: grab;
+        }
+        .waypoint-item:active,
+        .waypoint-scroll-bar.is-dragging .waypoint-item {
+          cursor: grabbing;
+        }
+        :global(.waypoint-draggable-cursor),
+        :global(.waypoint-draggable-cursor:hover) {
+          cursor: grab !important;
+        }
+        :global(.waypoint-draggable-cursor:active) {
+          cursor: grabbing !important;
+        }
       `}</style>
 
       <div className="bg-card border border-border p-3 rounded-xl shadow-xs space-y-2.5">
@@ -1312,7 +1421,16 @@ export default function AssetMap({
           </div>
         </div>
 
-        <div className="no-scrollbar flex flex-row items-center overflow-x-auto py-2 px-1 gap-2 whitespace-nowrap">
+        <div
+          ref={waypointBarRef}
+          onMouseDown={handleBarMouseDown}
+          onMouseMove={handleBarMouseMove}
+          onMouseUp={endBarDrag}
+          onMouseLeave={endBarDrag}
+          className={`waypoint-scroll-bar no-scrollbar flex flex-row items-center overflow-x-auto py-2 px-1 gap-2 whitespace-nowrap ${
+            isDraggingBar ? 'is-dragging' : ''
+          }`}
+        >
           {terminalLogs.map((log: any, idx: number) => {
             const isLast = idx === terminalLogs.length - 1;
             const isOutside = Boolean(outsideFlags[idx]);
@@ -1347,8 +1465,16 @@ export default function AssetMap({
                   </div>
                 )}
                 <button
-                  onClick={() => handleZoomToWaypoint(waypointNum, parseFloat(log.latitude), parseFloat(log.longitude))}
-                  className={`group flex items-center gap-2.5 border px-3 py-1.5 rounded-lg transition-all cursor-pointer shadow-2xs shrink-0 ${
+                  type="button"
+                  onClick={() => {
+                    if (dragStateRef.current.moved) return;
+                    handleZoomToWaypoint(
+                      waypointNum,
+                      parseFloat(log.latitude),
+                      parseFloat(log.longitude)
+                    );
+                  }}
+                  className={`waypoint-item group flex items-center gap-2.5 border px-3 py-1.5 rounded-lg transition-all shadow-2xs shrink-0 ${
                     isOutside
                       ? 'bg-red-500/10 border-red-500/50 hover:bg-red-500/15'
                       : isHighlighted

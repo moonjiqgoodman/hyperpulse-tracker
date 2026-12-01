@@ -1,5 +1,8 @@
 import { NextResponse } from 'next/server';
 import mysql from 'mysql2/promise';
+import mqtt from 'mqtt';
+
+type QosLevel = 0 | 1 | 2;
 
 const pool = mysql.createPool({
   host: process.env.DB_HOST || 'localhost',
@@ -14,6 +17,151 @@ const pool = mysql.createPool({
 const VALID_CERT_URL =
   process.env.MYRIOTA_CERT_URL ||
   'https://security.myriota.com/data-13f7751f3c5df569a6c9c42a9ce73a8a.crt';
+
+const globalForAlarm = globalThis as unknown as {
+  lastBgAlarmState?: Record<string, boolean>;
+};
+const lastBgAlarmState = globalForAlarm.lastBgAlarmState ?? (globalForAlarm.lastBgAlarmState = {});
+
+function parseJsonSafe(raw: any) {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  return raw;
+}
+
+function extractPolygonRingLatLng(geojson: any): [number, number][] {
+  const parsed = parseJsonSafe(geojson);
+  if (!parsed) return [];
+
+  let coords: any = null;
+  if (parsed.type === 'FeatureCollection') {
+    const feat = parsed.features?.find(
+      (f: any) => f?.geometry?.type === 'Polygon' || f?.geometry?.type === 'MultiPolygon'
+    );
+    if (feat?.geometry?.type === 'Polygon') coords = feat.geometry.coordinates?.[0];
+    else if (feat?.geometry?.type === 'MultiPolygon') coords = feat.geometry.coordinates?.[0]?.[0];
+  } else if (parsed.type === 'Feature') {
+    if (parsed.geometry?.type === 'Polygon') coords = parsed.geometry.coordinates?.[0];
+    else if (parsed.geometry?.type === 'MultiPolygon') coords = parsed.geometry.coordinates?.[0]?.[0];
+  } else if (parsed.type === 'Polygon') {
+    coords = parsed.coordinates?.[0];
+  } else if (parsed.type === 'MultiPolygon') {
+    coords = parsed.coordinates?.[0]?.[0];
+  }
+
+  if (!Array.isArray(coords) || coords.length < 3) return [];
+
+  return coords
+    .filter((pair: any) => Array.isArray(pair) && pair.length >= 2)
+    .map((pair: any) => [Number(pair[1]), Number(pair[0])] as [number, number])
+    .filter(([lat, lng]) => !isNaN(lat) && !isNaN(lng));
+}
+
+function isPointInPolygon(lat: number, lng: number, ring: [number, number][]): boolean {
+  if (isNaN(lat) || isNaN(lng) || !ring || ring.length < 3) return true;
+
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][1];
+    const yi = ring[i][0];
+    const xj = ring[j][1];
+    const yj = ring[j][0];
+
+    const intersect =
+      yi > lat !== yj > lat &&
+      lng < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-15) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function normalizeQos(value: unknown): QosLevel {
+  const num = Number(value);
+  return num === 0 || num === 2 ? num : 1;
+}
+
+async function getActiveZoneRing(): Promise<[number, number][]> {
+  try {
+    const [rows]: any = await pool.query(
+      `SELECT geojson_data
+       FROM geojson_layers
+       WHERE (is_visible IS NULL OR is_visible = 1)
+       ORDER BY is_active DESC, id ASC
+       LIMIT 1`
+    );
+    if (!Array.isArray(rows) || rows.length === 0) return [];
+    return extractPolygonRingLatLng(rows[0]?.geojson_data);
+  } catch (err) {
+    console.error('Failed to load active GeoJSON zone for geofence check:', err);
+    return [];
+  }
+}
+
+async function publishAlarmMqtt(terminalId: string, alarmOn: boolean) {
+  try {
+    const [rows]: any = await pool.query(
+      `SELECT broker_host, broker_port, protocol, client_id, username, password, telemetry_topic, qos, is_enabled
+       FROM mqtt_settings
+       WHERE id = 1
+       LIMIT 1`
+    );
+
+    const cfg = Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
+    if (!cfg || !Boolean(cfg.is_enabled)) return;
+
+    const host = cfg.broker_host || 'broker.emqx.io';
+    const port = Number(cfg.broker_port || 8084);
+    const protocol = ['mqtt', 'mqtts', 'ws', 'wss'].includes(cfg.protocol) ? cfg.protocol : 'wss';
+    const rawTopic = String(cfg.telemetry_topic || 'hyperpulse/+/telemetry').trim();
+    const topic = rawTopic.includes('+') ? rawTopic.replace('+', terminalId) : rawTopic;
+    const qos: QosLevel = normalizeQos(cfg.qos ?? 1);
+    const payload = JSON.stringify({ Alarm: alarmOn });
+
+    const brokerUrl =
+      protocol === 'ws' || protocol === 'wss'
+        ? `${protocol}://${host}:${port}/mqtt`
+        : `${protocol}://${host}:${port}`;
+
+    await new Promise<void>((resolve, reject) => {
+      const client = mqtt.connect(brokerUrl, {
+        clientId: `${cfg.client_id || 'hyperpulse-bg'}-${Date.now()}`,
+        username: cfg.username || undefined,
+        password: cfg.password || undefined,
+        connectTimeout: 4000,
+      });
+
+      const timer = setTimeout(() => {
+        client.end(true);
+        reject(new Error('Background MQTT publish timeout'));
+      }, 5000);
+
+      client.on('connect', () => {
+        client.publish(topic, payload, { qos }, (err) => {
+          clearTimeout(timer);
+          client.end(true);
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+
+      client.on('error', (err) => {
+        clearTimeout(timer);
+        client.end(true);
+        reject(err);
+      });
+    });
+
+    console.log(`Background MQTT alarm published -> Topic: ${topic}, Payload: ${payload}`);
+  } catch (err) {
+    console.error('Background MQTT alarm publish error:', err);
+  }
+}
 
 async function getAddressFromCoords(lat: number, lng: number) {
   if (lat === 0 && lng === 0) return 'Unknown Location';
@@ -151,6 +299,23 @@ export async function POST(request: Request) {
     console.log(
       `DB saved for ${terminalId} -> Lat: ${lat}, Lng: ${lng}, GPS Time (MYT): ${recordedAtMyt}, Server Time (MYT): ${timestampMy}`
     );
+
+    // Background Geofence Check -> MQTT Siren Alarm
+    if (!(lat === 0 && lng === 0) && !isNaN(lat) && !isNaN(lng)) {
+      const ring = await getActiveZoneRing();
+      if (ring.length >= 3) {
+        const isOutside = !isPointInPolygon(lat, lng, ring);
+        const key = String(terminalId).trim();
+        const prevState = lastBgAlarmState[key];
+
+        if (prevState !== isOutside && !(prevState === undefined && !isOutside)) {
+          lastBgAlarmState[key] = isOutside;
+          await publishAlarmMqtt(key, isOutside);
+        } else if (prevState === undefined) {
+          lastBgAlarmState[key] = false;
+        }
+      }
+    }
 
     return NextResponse.json(
       {

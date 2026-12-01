@@ -14,6 +14,7 @@ import {
   faTemperatureHigh,
   faTemperatureLow,
   faTree,
+  faServer,
 } from '@fortawesome/free-solid-svg-icons';
 
 interface DeviceLog {
@@ -357,20 +358,6 @@ export default function Sidebar({
 
         <div className="p-3 border-t border-border bg-card/50 flex flex-col gap-1.5 shrink-0">
           <Link
-            href="/mapping/coord"
-            className={`flex items-center justify-between px-3 py-1.5 rounded-md text-xs font-medium transition-colors border ${
-              pathname === '/mapping/coord'
-                ? 'bg-primary text-primary-foreground border-primary'
-                : 'bg-background text-foreground hover:bg-muted border-border'
-            }`}
-          >
-            <div className="flex items-center gap-2">
-              <FontAwesomeIcon icon={faTree} className="h-3.5 w-3.5 opacity-80" />
-              <span>Green Area Zone</span>
-            </div>
-          </Link>
-
-          <Link
             href="/devices"
             className={`flex items-center justify-between px-3 py-1.5 rounded-md text-xs font-medium transition-colors border ${
               pathname === '/devices'
@@ -386,6 +373,20 @@ export default function Sidebar({
           </Link>
 
           <Link
+            href="/mapping/coord"
+            className={`flex items-center justify-between px-3 py-1.5 rounded-md text-xs font-medium transition-colors border ${
+              pathname === '/mapping/coord'
+                ? 'bg-primary text-primary-foreground border-primary'
+                : 'bg-background text-foreground hover:bg-muted border-border'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <FontAwesomeIcon icon={faTree} className="h-3.5 w-3.5 opacity-80" />
+              <span>Green Area Zone</span>
+            </div>
+          </Link>
+
+          <Link
             href="/users"
             className={`flex items-center justify-between px-3 py-1.5 rounded-md text-xs font-medium transition-colors border ${
               pathname === '/users'
@@ -398,6 +399,25 @@ export default function Sidebar({
               <span>User Management</span>
             </div>
           </Link>
+
+          <div className="pt-1.5 mt-0.5 border-t border-border/70 flex flex-col gap-1">
+            <span className="px-1 text-[10px] font-mono uppercase tracking-wider text-muted-foreground font-semibold">
+              Gateway
+            </span>
+            <Link
+              href="/mqtt-settings"
+              className={`flex items-center justify-between px-3 py-1.5 rounded-md text-xs font-medium transition-colors border ${
+                pathname === '/mqtt-settings'
+                  ? 'bg-primary text-primary-foreground border-primary'
+                  : 'bg-background text-foreground hover:bg-muted border-border'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <FontAwesomeIcon icon={faServer} className="h-3.5 w-3.5 opacity-80" />
+                <span>MQTT</span>
+              </div>
+            </Link>
+          </div>
 
           <p className="text-[9px] font-mono text-muted-foreground tracking-wide text-center pt-1">
             © IPINFRA NETWORKS SDN BHD
