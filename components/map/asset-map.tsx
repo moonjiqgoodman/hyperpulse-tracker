@@ -52,14 +52,14 @@ const WAYPOINT_COLORS = [
 ];
 
 const MESSAGE_REASONS: Record<number, string> = {
-  0: 'First message sent after boot (~60s after startup)',
-  1: 'Stationary interval elapsed',
-  2: 'Movement started (transitioned from stationary)',
-  3: 'Movement stopped (was in motion, now stopped)',
-  4: 'Movement interval elapsed (remains in motion)',
-  5: 'Reserved for future use',
-  6: 'Device tampered with',
-  7: 'Alert interval elapsed (ongoing alert state)',
+  0: 'The first message sent after boot. Triggered ~60 seconds after startup.',
+  1: 'Stationary interval elapsed: the device has been stationary for the configured stationary interval.',
+  2: 'Movement started: the device was stationary, and movement has now been detected.',
+  3: 'Movement stopped: the device was in motion and has since stopped.',
+  4: 'Movement interval elapsed: The device was in motion and remains in motion.',
+  5: 'Reserved for future use.',
+  6: 'The device has been tampered with. Sent once when tamper is first detected.',
+  7: 'Alert interval elapsed: an ongoing report while the device remains in the alerted state.',
 };
 
 function parseJsonSafe(raw: any) {
@@ -154,6 +154,99 @@ function formatKm(km: number): string {
   return `${km.toFixed(2)} km`;
 }
 
+function renderChartToPngBase64(
+  title: string,
+  yLabel: string,
+  labels: string[],
+  values: number[],
+  barColor: string
+): string | null {
+  const canvas = document.createElement('canvas');
+  canvas.width = 640;
+  canvas.height = 320;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  ctx.fillStyle = '#0f172a';
+  ctx.font = 'bold 15px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(title, canvas.width / 2, 26);
+
+  const padLeft = 64;
+  const padRight = 24;
+  const padTop = 48;
+  const padBottom = 52;
+  const plotW = canvas.width - padLeft - padRight;
+  const plotH = canvas.height - padTop - padBottom;
+
+  const maxVal = Math.max(1, ...values.map((v) => (Number.isFinite(v) ? v : 0)));
+
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.lineWidth = 1;
+  ctx.fillStyle = '#475569';
+  ctx.font = '11px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+
+  const ticks = 4;
+  for (let t = 0; t <= ticks; t++) {
+    const ratio = t / ticks;
+    const y = padTop + plotH - ratio * plotH;
+    ctx.beginPath();
+    ctx.moveTo(padLeft, y);
+    ctx.lineTo(padLeft + plotW, y);
+    ctx.stroke();
+
+    const valText = (maxVal * ratio).toFixed(maxVal < 10 ? 2 : 1);
+    ctx.fillText(valText, padLeft - 8, y);
+  }
+
+  ctx.save();
+  ctx.translate(16, padTop + plotH / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#334155';
+  ctx.font = 'bold 12px sans-serif';
+  ctx.fillText(yLabel, 0, 0);
+  ctx.restore();
+
+  const count = Math.max(1, labels.length);
+  const slotW = plotW / count;
+  const barW = Math.max(6, Math.min(36, slotW * 0.65));
+
+  values.forEach((rawVal, i) => {
+    const val = Number.isFinite(rawVal) ? Math.max(0, rawVal) : 0;
+    const h = (val / maxVal) * plotH;
+    const x = padLeft + i * slotW + (slotW - barW) / 2;
+    const y = padTop + plotH - h;
+
+    ctx.fillStyle = barColor;
+    ctx.fillRect(x, y, barW, h);
+
+    const step = Math.ceil(count / 12);
+    if (i % step === 0 || i === count - 1) {
+      ctx.fillStyle = '#475569';
+      ctx.font = '10px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(labels[i], x + barW / 2, padTop + plotH + 8);
+    }
+  });
+
+  ctx.strokeStyle = '#64748b';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(padLeft, padTop);
+  ctx.lineTo(padLeft, padTop + plotH);
+  ctx.lineTo(padLeft + plotW, padTop + plotH);
+  ctx.stroke();
+
+  return canvas.toDataURL('image/png').split(',')[1] || null;
+}
+
 export default function AssetMap({
   devices = [],
   selectedDevice,
@@ -193,6 +286,7 @@ export default function AssetMap({
   const [isClient, setIsClient] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isExportingImage, setIsExportingImage] = useState(false);
+  const [isExportingExcel, setIsExportingExcel] = useState(false);
   const [activePolygon, setActivePolygon] = useState<ActivePolygonZone | null>(null);
 
   // Date & Time Range Filter States (YYYY-MM-DDTHH:mm in MYT)
@@ -346,7 +440,9 @@ export default function AssetMap({
   };
 
   const getDeviceName = (terminalId: string) => {
-    const found = registeredDevices.find((d) => String(d.terminal_id).trim() === String(terminalId).trim());
+    const found = registeredDevices.find(
+      (d) => String(d.terminal_id).trim() === String(terminalId).trim()
+    );
     return found ? found.device_name : terminalId;
   };
 
@@ -410,7 +506,7 @@ export default function AssetMap({
     for (const p of parts) {
       if (p.type !== 'literal') map[p.type] = p.value;
     }
-    const hh = map.hour === '24' ? '00' : (map.hour || '00');
+    const hh = map.hour === '24' ? '00' : map.hour || '00';
     return `${map.day || '00'}${map.month || '00'}${map.year || '0000'}${hh}`;
   };
 
@@ -425,7 +521,8 @@ export default function AssetMap({
   };
 
   const getTimeGapText = (log: any): string => {
-    const rawTransmit = log?.recorded_at !== undefined && log?.recorded_at !== null ? log.recorded_at : log?.time;
+    const rawTransmit =
+      log?.recorded_at !== undefined && log?.recorded_at !== null ? log.recorded_at : log?.time;
     const rawReceive = log?.timestamp_my;
     if (!rawTransmit || !rawReceive) return 'N/A';
 
@@ -456,7 +553,9 @@ export default function AssetMap({
     if (!timestampMy) return 'Unknown';
     try {
       const dbDate = String(timestampMy).trim().replace(' ', 'T');
-      const past = new Date(dbDate.endsWith('Z') || dbDate.includes('+') ? dbDate : dbDate + '+08:00').getTime();
+      const past = new Date(
+        dbDate.endsWith('Z') || dbDate.includes('+') ? dbDate : dbDate + '+08:00'
+      ).getTime();
       const now = new Date().getTime();
       const diffMs = now - past;
 
@@ -474,7 +573,8 @@ export default function AssetMap({
   };
 
   const formatGpsTimeToMalaysia12Hour = (log: any) => {
-    const rawTime = log.recorded_at !== undefined && log.recorded_at !== null ? log.recorded_at : log.time;
+    const rawTime =
+      log.recorded_at !== undefined && log.recorded_at !== null ? log.recorded_at : log.time;
     if (rawTime === null || rawTime === undefined) return 'N/A';
     try {
       const date = getNormalizedDate(rawTime);
@@ -522,7 +622,8 @@ export default function AssetMap({
   };
 
   const getBatteryStats = (voltageVal: any) => {
-    const voltage = voltageVal !== null && voltageVal !== undefined ? parseFloat(voltageVal) : NaN;
+    const voltage =
+      voltageVal !== null && voltageVal !== undefined ? parseFloat(voltageVal) : NaN;
     if (isNaN(voltage) || voltage <= 0) {
       return { percent: 0, text: 'N/A', color: 'text-muted-foreground', icon: faBatteryEmpty };
     }
@@ -556,7 +657,7 @@ export default function AssetMap({
       if (!mapContainerRef.current || mapRef.current) return;
 
       const map = L.map(mapContainerRef.current, {
-        center: [3.1390, 101.6869],
+        center: [3.139, 101.6869],
         zoom: 6,
         maxZoom: 22,
         scrollWheelZoom: true,
@@ -627,7 +728,8 @@ export default function AssetMap({
     });
   }, [activePolygon, isClient]);
 
-  const targetTerminal = selectedDevice || (devices.length > 0 ? devices[0]?.terminal_id : null);
+  const targetTerminal =
+    selectedDevice || (devices.length > 0 ? devices[0]?.terminal_id : null);
 
   const allTerminalLogs = useMemo(() => {
     return devices
@@ -688,10 +790,7 @@ export default function AssetMap({
     });
   }, [targetTerminal, activePolygonRing.length, terminalLogs.length, outsideFlags]);
 
-  const outsideCount = useMemo(
-    () => outsideFlags.filter(Boolean).length,
-    [outsideFlags]
-  );
+  const outsideCount = useMemo(() => outsideFlags.filter(Boolean).length, [outsideFlags]);
 
   const distanceMetrics = useMemo(() => {
     let cumulative = 0;
@@ -778,12 +877,16 @@ export default function AssetMap({
         const receivedTime = formatServerTimeToMalaysia12Hour(log);
         const timeGapText = getTimeGapText(log);
         const batteryInfo = getBatteryStats(log.battery_voltage);
-        const elevationStr = log.elevation !== null && log.elevation !== undefined ? `${log.elevation} m` : 'N/A';
-        const tempStr = log.temperature !== null && log.temperature !== undefined ? `${log.temperature} °C` : 'N/A';
+        const elevationStr =
+          log.elevation !== null && log.elevation !== undefined ? `${log.elevation} m` : 'N/A';
+        const tempStr =
+          log.temperature !== null && log.temperature !== undefined
+            ? `${log.temperature} °C`
+            : 'N/A';
+        const hasReason = log.reason !== undefined && log.reason !== null && log.reason !== '';
+        const reasonNum = hasReason ? Number(log.reason) : null;
         const reasonDesc =
-          log.reason !== undefined && MESSAGE_REASONS[Number(log.reason)]
-            ? `(${MESSAGE_REASONS[Number(log.reason)]})`
-            : '';
+          reasonNum !== null && MESSAGE_REASONS[reasonNum] ? `(${MESSAGE_REASONS[reasonNum]})` : '';
         const latLngStr = `${lat.toFixed(6)}, ${lng.toFixed(6)}`;
         const copyTextVal = `${latLngStr}, ${gpsTime}`;
         const copyKeyId = `waypoint-${waypointNumber}`;
@@ -847,7 +950,7 @@ export default function AssetMap({
               </tr>
               <tr>
                 <td style="padding: 2px 0; color: #6b7280;">Reason:</td>
-                <td style="padding: 2px 0; font-weight: 600;">${log.reason !== undefined ? `${log.reason} ${reasonDesc}` : 'N/A'}</td>
+                <td style="padding: 2px 0; font-weight: 600;">${hasReason ? `${log.reason} ${reasonDesc}` : 'N/A'}</td>
               </tr>
               <tr>
                 <td style="padding: 2px 0; color: #6b7280; font-weight: 600;">Received Time:</td>
@@ -1059,7 +1162,11 @@ export default function AssetMap({
     setCurrentPlaybackIndex(0);
     if (popupTimeoutRef.current) clearTimeout(popupTimeoutRef.current);
     if (terminalLogs.length > 0) {
-      handleZoomToWaypoint(1, parseFloat(terminalLogs[0].latitude), parseFloat(terminalLogs[0].longitude));
+      handleZoomToWaypoint(
+        1,
+        parseFloat(terminalLogs[0].latitude),
+        parseFloat(terminalLogs[0].longitude)
+      );
     }
   };
 
@@ -1091,24 +1198,23 @@ export default function AssetMap({
 
   const latestLog = terminalLogs.length > 0 ? terminalLogs[terminalLogs.length - 1] : null;
   const latestDistanceInfo =
-    distanceMetrics.length > 0 ? distanceMetrics[distanceMetrics.length - 1] : { legKm: 0, cumulativeKm: 0 };
+    distanceMetrics.length > 0
+      ? distanceMetrics[distanceMetrics.length - 1]
+      : { legKm: 0, cumulativeKm: 0 };
   const latestBattery = getBatteryStats(latestLog?.battery_voltage);
   const activeDeviceName = targetTerminal ? getDeviceName(targetTerminal) : 'N/A';
   const expectedDeletePhrase = `DELETE DEVICE ${activeDeviceName}`;
 
   const buildExportBaseName = () => {
-    const safeDeviceName = activeDeviceName.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'Device';
+    const safeDeviceName =
+      activeDeviceName.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'Device';
     const wpCount = terminalLogs.length;
 
     const firstLogMs = wpCount > 0 ? getGpsSortTime(terminalLogs[0]) : Date.now();
     const lastLogMs = wpCount > 0 ? getGpsSortTime(terminalLogs[wpCount - 1]) : Date.now();
 
-    const startDateObj = startDateTime
-      ? getNormalizedDate(startDateTime)
-      : new Date(firstLogMs);
-    const endDateObj = endDateTime
-      ? getNormalizedDate(endDateTime)
-      : new Date(lastLogMs);
+    const startDateObj = startDateTime ? getNormalizedDate(startDateTime) : new Date(firstLogMs);
+    const endDateObj = endDateTime ? getNormalizedDate(endDateTime) : new Date(lastLogMs);
 
     const startCode = formatDdMmyyyyHh(startDateObj);
     const endCode = formatDdMmyyyyHh(endDateObj);
@@ -1137,7 +1243,9 @@ export default function AssetMap({
       ctx.fillRect(0, 0, width, height);
 
       const containerRect = container.getBoundingClientRect();
-      const tileImgs = Array.from(container.querySelectorAll('.leaflet-tile-pane img')) as HTMLImageElement[];
+      const tileImgs = Array.from(
+        container.querySelectorAll('.leaflet-tile-pane img')
+      ) as HTMLImageElement[];
 
       for (const img of tileImgs) {
         if (!img.complete || img.naturalWidth === 0) continue;
@@ -1173,7 +1281,10 @@ export default function AssetMap({
 
       if (terminalLogs.length > 0) {
         const points = terminalLogs.map((log: any, idx: number) => {
-          const pt = map.latLngToContainerPoint([parseFloat(log.latitude), parseFloat(log.longitude)]);
+          const pt = map.latLngToContainerPoint([
+            parseFloat(log.latitude),
+            parseFloat(log.longitude),
+          ]);
           return { x: pt.x, y: pt.y, log, isOutside: Boolean(outsideFlags[idx]) };
         });
 
@@ -1238,10 +1349,21 @@ export default function AssetMap({
     }
   };
 
-  const latestElevation = latestLog?.elevation !== null && latestLog?.elevation !== undefined ? `${latestLog.elevation}m` : 'N/A';
-  const latestTemp = latestLog?.temperature !== null && latestLog?.temperature !== undefined ? `${latestLog.temperature}°C` : 'N/A';
+  const latestElevation =
+    latestLog?.elevation !== null && latestLog?.elevation !== undefined
+      ? `${latestLog.elevation}m`
+      : 'N/A';
+  const latestTemp =
+    latestLog?.temperature !== null && latestLog?.temperature !== undefined
+      ? `${latestLog.temperature}°C`
+      : 'N/A';
   const tempNum = latestLog?.temperature !== undefined ? Number(latestLog.temperature) : 0;
-  const tempAnimClass = tempNum > 40 ? 'text-destructive font-bold animate-pulse' : tempNum > 30 ? 'text-amber-500 font-semibold' : 'text-amber-400';
+  const tempAnimClass =
+    tempNum > 40
+      ? 'text-destructive font-bold animate-pulse'
+      : tempNum > 30
+      ? 'text-amber-500 font-semibold'
+      : 'text-amber-400';
 
   const handleZoomToWaypoint = (waypointNum: number, lat: number, lng: number) => {
     userInteractedRef.current = true;
@@ -1272,76 +1394,182 @@ export default function AssetMap({
     }
   };
 
-  const handleExportExcel = () => {
-    if (!terminalLogs || terminalLogs.length === 0) return;
+  const handleExportExcel = async () => {
+    if (!terminalLogs || terminalLogs.length === 0 || isExportingExcel) return;
 
-    const headers = [
-      'Waypoint #',
-      'Device Name',
-      'Terminal ID',
-      'Zone Status',
-      'Latitude',
-      'Longitude',
-      'Leg Distance (km)',
-      'Cumulative Distance (km)',
-      'Elevation (m)',
-      'Temperature (°C)',
-      'Battery (%)',
-      'GPS Time (Transmit)',
-      'Received Time (Server)',
-      'Time Gap',
-      'Address',
-    ];
+    setIsExportingExcel(true);
+    try {
+      const ExcelJS = await import('exceljs');
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet('Telemetry & Graphs');
 
-    const rows = terminalLogs.map((log: any, idx: number) => {
-      const devName = getDeviceName(log.terminal_id);
-      const lat = log.latitude;
-      const lng = log.longitude;
-      const zoneStatus =
-        activePolygonRing.length < 3
-          ? 'No Active Zone'
-          : outsideFlags[idx]
-          ? 'Outside Active Zone'
-          : 'Inside Active Zone';
-      const dist = distanceMetrics[idx] || { legKm: 0, cumulativeKm: 0 };
-      const elevation = log.elevation !== null && log.elevation !== undefined ? log.elevation : 'N/A';
-      const temperature = log.temperature !== null && log.temperature !== undefined ? log.temperature : 'N/A';
-      const batt = log.battery_voltage !== null && log.battery_voltage !== undefined ? `${getBatteryStats(log.battery_voltage).percent}%` : 'N/A';
-      const gpsTime = formatGpsTimeToMalaysia12Hour(log);
-      const receivedTime = formatServerTimeToMalaysia12Hour(log);
-      const timeGap = getTimeGapText(log);
+      const headers = [
+        'Waypoint #',
+        'Device Name',
+        'Terminal ID',
+        'Zone Status',
+        'Latitude',
+        'Longitude',
+        'GPS Gap (km)',
+        'Cumulative Distance (km)',
+        'Elevation (m)',
+        'Temperature (°C)',
+        'Battery (%)',
+        'Reason Code',
+        'Reason Description',
+        'GPS Time (Transmit)',
+        'Received Time (Server)',
+        'Gap Received Time (mins)',
+        'Time Gap',
+        'Address',
+      ];
 
-      const addr = `"${(log.address || '').replace(/"/g, '""')}"`;
+      const headerRow = sheet.addRow(headers);
+      headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      headerRow.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FF1E293B' },
+      };
 
-      return [
-        idx + 1,
-        `"${devName}"`,
-        `"${log.terminal_id}"`,
-        `"${zoneStatus}"`,
-        lat,
-        lng,
-        dist.legKm.toFixed(2),
-        dist.cumulativeKm.toFixed(2),
-        elevation,
-        temperature,
-        batt,
-        `"${gpsTime}"`,
-        `"${receivedTime}"`,
-        `"${timeGap}"`,
-        addr,
-      ].join(',');
-    });
+      const wpLabels: string[] = [];
+      const receiveGapVals: number[] = [];
+      const gpsGapVals: number[] = [];
 
-    const csvContent = [headers.join(','), ...rows].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
+      terminalLogs.forEach((log: any, idx: number) => {
+        const devName = getDeviceName(log.terminal_id);
+        const lat = parseFloat(log.latitude);
+        const lng = parseFloat(log.longitude);
+        const zoneStatus =
+          activePolygonRing.length < 3
+            ? 'No Active Zone'
+            : outsideFlags[idx]
+            ? 'Outside Active Zone'
+            : 'Inside Active Zone';
+        const dist = distanceMetrics[idx] || { legKm: 0, cumulativeKm: 0 };
+        const elevation =
+          log.elevation !== null && log.elevation !== undefined ? Number(log.elevation) : null;
+        const temperature =
+          log.temperature !== null && log.temperature !== undefined ? Number(log.temperature) : null;
+        const battPct =
+          log.battery_voltage !== null && log.battery_voltage !== undefined
+            ? getBatteryStats(log.battery_voltage).percent
+            : null;
 
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `${buildExportBaseName()}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+        const hasReason = log.reason !== undefined && log.reason !== null && log.reason !== '';
+        const reasonCode = hasReason ? Number(log.reason) : null;
+        const reasonDesc =
+          reasonCode !== null
+            ? MESSAGE_REASONS[reasonCode] || `Reason ${reasonCode}`
+            : 'N/A';
+
+        const gpsTime = formatGpsTimeToMalaysia12Hour(log);
+        const receivedTime = formatServerTimeToMalaysia12Hour(log);
+        const timeGapLabel = getTimeGapText(log);
+
+        let gapMinutes: number | null = null;
+        try {
+          const rawTransmit =
+            log.recorded_at !== undefined && log.recorded_at !== null ? log.recorded_at : log.time;
+          const rawReceive = log.timestamp_my;
+          if (rawTransmit && rawReceive) {
+            const transmitMs = getNormalizedDate(rawTransmit).getTime();
+            const receiveMs = getNormalizedDate(rawReceive).getTime();
+            if (!isNaN(transmitMs) && !isNaN(receiveMs) && transmitMs > 0 && receiveMs > 0) {
+              gapMinutes = Number((Math.abs(receiveMs - transmitMs) / (1000 * 60)).toFixed(2));
+            }
+          }
+        } catch {
+          gapMinutes = null;
+        }
+
+        const wpLabel = `#${idx + 1}`;
+        wpLabels.push(wpLabel);
+        receiveGapVals.push(gapMinutes ?? 0);
+        gpsGapVals.push(Number(dist.legKm.toFixed(2)));
+
+        sheet.addRow([
+          wpLabel,
+          devName,
+          log.terminal_id,
+          zoneStatus,
+          isNaN(lat) ? null : Number(lat.toFixed(6)),
+          isNaN(lng) ? null : Number(lng.toFixed(6)),
+          Number(dist.legKm.toFixed(2)),
+          Number(dist.cumulativeKm.toFixed(2)),
+          elevation,
+          temperature,
+          battPct,
+          reasonCode,
+          reasonDesc,
+          gpsTime,
+          receivedTime,
+          gapMinutes,
+          timeGapLabel,
+          log.address || 'N/A',
+        ]);
+      });
+
+      const chartStartRow = terminalLogs.length + 3;
+
+      const receiveChartBase64 = renderChartToPngBase64(
+        'Gap Received Time Payload (mins)',
+        'Minutes',
+        wpLabels,
+        receiveGapVals,
+        '#2563eb'
+      );
+      if (receiveChartBase64) {
+        const imgId1 = workbook.addImage({
+          base64: receiveChartBase64,
+          extension: 'png',
+        });
+        sheet.addImage(imgId1, {
+          tl: { col: 0, row: chartStartRow },
+          ext: { width: 520, height: 260 },
+        });
+      }
+
+      const gpsGapChartBase64 = renderChartToPngBase64(
+        'GPS Gap Distance (km)',
+        'Distance (km)',
+        wpLabels,
+        gpsGapVals,
+        '#d97706'
+      );
+      if (gpsGapChartBase64) {
+        const imgId2 = workbook.addImage({
+          base64: gpsGapChartBase64,
+          extension: 'png',
+        });
+        sheet.addImage(imgId2, {
+          tl: { col: 8, row: chartStartRow },
+          ext: { width: 520, height: 260 },
+        });
+      }
+
+      sheet.columns.forEach((col: { width?: number }) => {
+        col.width = 20;
+      });
+
+      const buffer = await workbook.xlsx.writeBuffer();
+      const blob = new Blob([buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', `${buildExportBaseName()}.xlsx`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('Export Excel error:', err);
+      alert('Unable to generate Excel workbook.');
+    } finally {
+      setIsExportingExcel(false);
+    }
   };
 
   const handleConfirmReset = async () => {
@@ -1349,9 +1577,10 @@ export default function AssetMap({
 
     setIsDeleting(true);
     try {
-      const res = await fetch(`/api/webhook/myriota?terminal_id=${encodeURIComponent(targetTerminal)}`, {
-        method: 'DELETE',
-      });
+      const res = await fetch(
+        `/api/webhook/myriota?terminal_id=${encodeURIComponent(targetTerminal)}`,
+        { method: 'DELETE' }
+      );
       if (res.ok) {
         setIsResetModalOpen(false);
         setConfirmInput('');
@@ -1427,7 +1656,9 @@ export default function AssetMap({
                   onClick={togglePlayAnimation}
                   disabled={terminalLogs.length === 0}
                   className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer shadow-xs disabled:opacity-40 ${
-                    isPlaying ? 'bg-amber-500 hover:bg-amber-600 text-black font-bold' : 'bg-primary hover:bg-primary/90 text-primary-foreground'
+                    isPlaying
+                      ? 'bg-amber-500 hover:bg-amber-600 text-black font-bold'
+                      : 'bg-primary hover:bg-primary/90 text-primary-foreground'
                   }`}
                   title={isPlaying ? 'Pause Animation' : 'Play Waypoint Animation'}
                 >
@@ -1455,15 +1686,18 @@ export default function AssetMap({
               <>
                 <button
                   onClick={handleExportExcel}
-                  disabled={terminalLogs.length === 0}
+                  disabled={terminalLogs.length === 0 || isExportingExcel}
                   className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1 rounded-md text-xs font-medium transition-colors shadow-xs cursor-pointer disabled:opacity-40"
-                  title="Export filtered data to CSV/Excel"
+                  title="Export filtered data and charts to Excel (.xlsx)"
                 >
                   <FontAwesomeIcon icon={faFileExcel} className="h-3.5 w-3.5" />
-                  <span>Export</span>
+                  <span>{isExportingExcel ? 'Exporting...' : 'Export'}</span>
                 </button>
                 <button
-                  onClick={() => { setConfirmInput(''); setIsResetModalOpen(true); }}
+                  onClick={() => {
+                    setConfirmInput('');
+                    setIsResetModalOpen(true);
+                  }}
                   className="flex items-center gap-1.5 bg-destructive hover:bg-destructive/90 text-white px-2.5 py-1 rounded-md text-xs font-medium transition-colors shadow-xs cursor-pointer"
                   title="Reset / Delete all telemetry data"
                 >
@@ -1535,7 +1769,9 @@ export default function AssetMap({
                       ? 'bg-primary/10 border-primary ring-2 ring-primary/30'
                       : 'bg-background hover:bg-muted/80 border-border'
                   }`}
-                  title={`Focus on Waypoint #${waypointNum}${isOutside ? ' (Outside Active Zone)' : ''}\n${distanceTitle}\nGPS Time: ${gpsTimeMyt}\nReceived: ${fullTransmitMyt}`}
+                  title={`Focus on Waypoint #${waypointNum}${
+                    isOutside ? ' (Outside Active Zone)' : ''
+                  }\n${distanceTitle}\nGPS Time: ${gpsTimeMyt}\nReceived: ${fullTransmitMyt}`}
                 >
                   <span className="relative h-6 w-6 flex items-center justify-center shrink-0">
                     {isOutside && (
@@ -1587,22 +1823,34 @@ export default function AssetMap({
 
         {allTerminalLogs.length > 0 && (
           <div className="absolute top-3 left-3 z-[20] max-w-[calc(100%-240px)] flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-950/60 hover:bg-slate-950/75 text-white border border-white/15 backdrop-blur-md shadow-lg text-xs transition-colors">
-            <span className="font-mono text-[11px] font-semibold text-white">
-              Filter:
-            </span>
+            <span className="font-mono text-[11px] font-semibold text-white">Filter:</span>
 
             <select
               value={rangePreset}
               onChange={(e) => handlePresetChange(e.target.value)}
               className="bg-slate-900/70 text-white border border-white/15 rounded-md px-2 py-1 text-[11px] font-mono focus:outline-none focus:ring-1 focus:ring-amber-400/60 cursor-pointer"
             >
-              <option value="ALL" className="bg-slate-900 text-white">All Time</option>
-              <option value="1" className="bg-slate-900 text-white">Last 1 Hour</option>
-              <option value="3" className="bg-slate-900 text-white">Last 3 Hours</option>
-              <option value="6" className="bg-slate-900 text-white">Last 6 Hours</option>
-              <option value="12" className="bg-slate-900 text-white">Last 12 Hours</option>
-              <option value="24" className="bg-slate-900 text-white">Last 24 Hours</option>
-              <option value="CUSTOM" className="bg-slate-900 text-white">Custom Range</option>
+              <option value="ALL" className="bg-slate-900 text-white">
+                All Time
+              </option>
+              <option value="1" className="bg-slate-900 text-white">
+                Last 1 Hour
+              </option>
+              <option value="3" className="bg-slate-900 text-white">
+                Last 3 Hours
+              </option>
+              <option value="6" className="bg-slate-900 text-white">
+                Last 6 Hours
+              </option>
+              <option value="12" className="bg-slate-900 text-white">
+                Last 12 Hours
+              </option>
+              <option value="24" className="bg-slate-900 text-white">
+                Last 24 Hours
+              </option>
+              <option value="CUSTOM" className="bg-slate-900 text-white">
+                Custom Range
+              </option>
             </select>
 
             <label className="flex items-center gap-1 text-[11px] font-mono text-white/80">
@@ -1660,7 +1908,10 @@ export default function AssetMap({
             className="flex items-center gap-1.5 bg-slate-900/90 hover:bg-slate-900 text-white px-3 py-2 rounded-lg shadow-lg border border-white/20 text-xs font-medium transition-all backdrop-blur cursor-pointer"
             title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen Map'}
           >
-            <FontAwesomeIcon icon={isFullscreen ? faCompress : faExpand} className="h-3.5 w-3.5 text-amber-400" />
+            <FontAwesomeIcon
+              icon={isFullscreen ? faCompress : faExpand}
+              className="h-3.5 w-3.5 text-amber-400"
+            />
             <span>{isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}</span>
           </button>
         </div>
@@ -1695,17 +1946,22 @@ export default function AssetMap({
       ) : (
         <div className="text-xs text-muted-foreground bg-muted p-4 rounded-lg space-y-2.5 border border-border relative">
           <div className="absolute top-3 right-4 flex items-center gap-2 bg-background/90 backdrop-blur px-3 py-1.5 rounded-full border border-border shadow-sm font-mono z-20 -mt-1">
-            <FontAwesomeIcon icon={latestBattery.icon} className={`h-4 w-4 ${latestBattery.color}`} />
+            <FontAwesomeIcon
+              icon={latestBattery.icon}
+              className={`h-4 w-4 ${latestBattery.color}`}
+            />
             <span className="font-bold text-sm text-foreground">{latestBattery.percent}%</span>
           </div>
 
           <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1.5 border-b border-border/60 pb-2.5 pr-28">
             <div>
-              Device Name: <span className="font-bold text-foreground text-sm">{activeDeviceName}</span>
+              Device Name:{' '}
+              <span className="font-bold text-foreground text-sm">{activeDeviceName}</span>
             </div>
             <div className="flex flex-col sm:items-end gap-1 font-mono">
               <div>
-                Total Waypoints: <span className="font-bold text-foreground">{terminalLogs.length}</span>
+                Total Waypoints:{' '}
+                <span className="font-bold text-foreground">{terminalLogs.length}</span>
               </div>
               <div className="inline-flex items-center gap-1.5 text-amber-400 font-bold">
                 <FontAwesomeIcon icon={faRoute} className="h-3 w-3" />
@@ -1716,7 +1972,9 @@ export default function AssetMap({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 font-mono">
             <div>
               <span className="text-muted-foreground/80">Latest Coordinates:</span>{' '}
-              <span className="font-bold text-foreground">{latestLog.latitude}, {latestLog.longitude}</span>
+              <span className="font-bold text-foreground">
+                {latestLog.latitude}, {latestLog.longitude}
+              </span>
               {terminalLogs.length > 1 && (
                 <span className="ml-2 text-amber-400 font-semibold">
                   (+{formatKm(latestDistanceInfo.legKm)} from #{terminalLogs.length - 1})
@@ -1737,7 +1995,10 @@ export default function AssetMap({
                 </span>
                 <span className="text-muted-foreground">/</span>
                 <span className={`inline-flex items-center gap-1 font-bold ${tempAnimClass}`}>
-                  <FontAwesomeIcon icon={tempNum > 35 ? faTemperatureHigh : faTemperatureLow} className="h-3 w-3" />
+                  <FontAwesomeIcon
+                    icon={tempNum > 35 ? faTemperatureHigh : faTemperatureLow}
+                    className="h-3 w-3"
+                  />
                   {latestTemp}
                 </span>
               </div>
@@ -1747,12 +2008,17 @@ export default function AssetMap({
             <div>
               <span className="text-muted-foreground/80">Last Updated:</span>{' '}
               <span className="font-bold text-foreground">
-                {formatServerTimeToMalaysia12Hour(latestLog)} <span className="text-muted-foreground font-normal">({getServerTimeAgo(latestLog.timestamp_my)})</span>
+                {formatServerTimeToMalaysia12Hour(latestLog)}{' '}
+                <span className="text-muted-foreground font-normal">
+                  ({getServerTimeAgo(latestLog.timestamp_my)})
+                </span>
               </span>
             </div>
             <div>
               <span className="text-muted-foreground/80">Last Address:</span>{' '}
-              <span className="font-bold text-foreground leading-relaxed block sm:inline">{latestLog.address || 'N/A'}</span>
+              <span className="font-bold text-foreground leading-relaxed block sm:inline">
+                {latestLog.address || 'N/A'}
+              </span>
             </div>
           </div>
         </div>
@@ -1772,12 +2038,17 @@ export default function AssetMap({
             </div>
 
             <p className="text-xs text-muted-foreground leading-relaxed">
-              You are about to permanently delete all telemetry history and waypoints for <strong className="text-foreground">{activeDeviceName}</strong>.
+              You are about to permanently delete all telemetry history and waypoints for{' '}
+              <strong className="text-foreground">{activeDeviceName}</strong>.
             </p>
 
             <div className="space-y-2 pt-2">
               <label className="text-xs font-medium text-foreground block">
-                To confirm, type <span className="font-mono font-bold text-destructive select-all">{expectedDeletePhrase}</span> below:
+                To confirm, type{' '}
+                <span className="font-mono font-bold text-destructive select-all">
+                  {expectedDeletePhrase}
+                </span>{' '}
+                below:
               </label>
               <input
                 type="text"
