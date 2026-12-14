@@ -23,6 +23,7 @@ import {
   faCamera,
   faRotateLeft,
   faRoute,
+  faLayerGroup,
 } from '@fortawesome/free-solid-svg-icons';
 
 interface AssetMapProps {
@@ -49,6 +50,15 @@ const WAYPOINT_COLORS = [
   '#8b5cf6',
   '#ec4899',
   '#f97316',
+];
+
+const OTHER_DEVICE_COLORS = [
+  '#06b6d4',
+  '#a855f7',
+  '#f59e0b',
+  '#14b8a6',
+  '#f43f5e',
+  '#84cc16',
 ];
 
 const MESSAGE_REASONS: Record<number, string> = {
@@ -258,6 +268,7 @@ export default function AssetMap({
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapWrapperRef = useRef<HTMLDivElement | null>(null);
   const layerGroupRef = useRef<any | null>(null);
+  const otherDevicesLayerGroupRef = useRef<any | null>(null);
   const zoneLayerGroupRef = useRef<any | null>(null);
   const markersRef = useRef<{ [key: number]: any }>({});
   const polylineRef = useRef<any | null>(null);
@@ -288,6 +299,10 @@ export default function AssetMap({
   const [isExportingImage, setIsExportingImage] = useState(false);
   const [isExportingExcel, setIsExportingExcel] = useState(false);
   const [activePolygon, setActivePolygon] = useState<ActivePolygonZone | null>(null);
+
+  // Other device selector state ('ALL' or a specific terminal_id)
+  const [showOtherDevices, setShowOtherDevices] = useState(false);
+  const [selectedOtherTerminal, setSelectedOtherTerminal] = useState<string>('ALL');
 
   // Date & Time Range Filter States (YYYY-MM-DDTHH:mm in MYT)
   const [startDateTime, setStartDateTime] = useState<string>('');
@@ -385,6 +400,7 @@ export default function AssetMap({
     prevSelectedDeviceRef.current = selectedDevice;
     hasFittedBoundsRef.current = false;
     userInteractedRef.current = false;
+    setSelectedOtherTerminal('ALL');
     setIsPlaying(false);
     setCurrentPlaybackIndex(null);
     if (playbackTimerRef.current) clearInterval(playbackTimerRef.current);
@@ -684,9 +700,11 @@ export default function AssetMap({
       }).addTo(map);
 
       const zoneLayerGroup = L.layerGroup().addTo(map);
+      const otherDevicesLayerGroup = L.layerGroup().addTo(map);
       const layerGroup = L.layerGroup().addTo(map);
 
       zoneLayerGroupRef.current = zoneLayerGroup;
+      otherDevicesLayerGroupRef.current = otherDevicesLayerGroup;
       layerGroupRef.current = layerGroup;
       mapRef.current = map;
 
@@ -730,6 +748,200 @@ export default function AssetMap({
 
   const targetTerminal =
     selectedDevice || (devices.length > 0 ? devices[0]?.terminal_id : null);
+
+  const otherDeviceGroups = useMemo(() => {
+    const startMs = startDateTime ? getNormalizedDate(startDateTime).getTime() : null;
+    const endMs = endDateTime ? getNormalizedDate(endDateTime).getTime() + 59999 : null;
+    const grouped = new Map<string, any[]>();
+
+    devices.forEach((item: any) => {
+      const tid = String(item?.terminal_id || '').trim();
+      if (!tid || tid === String(targetTerminal || '').trim()) return;
+
+      const lat = parseFloat(item.latitude);
+      const lng = parseFloat(item.longitude);
+      if (isNaN(lat) || isNaN(lng)) return;
+
+      const logMs = getGpsSortTime(item);
+      if (startMs && !isNaN(startMs) && logMs < startMs) return;
+      if (endMs && !isNaN(endMs) && logMs > endMs) return;
+
+      if (!grouped.has(tid)) grouped.set(tid, []);
+      grouped.get(tid)!.push(item);
+    });
+
+    return Array.from(grouped.entries()).map(([terminalId, logs], idx) => ({
+      terminalId,
+      deviceName: getDeviceName(terminalId),
+      color: OTHER_DEVICE_COLORS[idx % OTHER_DEVICE_COLORS.length],
+      logs: logs.sort((a: any, b: any) => getGpsSortTime(a) - getGpsSortTime(b)),
+    }));
+  }, [devices, targetTerminal, startDateTime, endDateTime, registeredDevices]);
+
+  const otherDevicesCount = otherDeviceGroups.length;
+
+  useEffect(() => {
+    if (
+      selectedOtherTerminal !== 'ALL' &&
+      !otherDeviceGroups.some((g) => g.terminalId === selectedOtherTerminal)
+    ) {
+      setSelectedOtherTerminal('ALL');
+    }
+  }, [otherDeviceGroups, selectedOtherTerminal]);
+
+  const activeOtherDeviceGroups = useMemo(() => {
+    if (!showOtherDevices) return [];
+    if (selectedOtherTerminal === 'ALL') return otherDeviceGroups;
+    return otherDeviceGroups.filter((g) => g.terminalId === selectedOtherTerminal);
+  }, [showOtherDevices, selectedOtherTerminal, otherDeviceGroups]);
+
+  const handleSelectOtherDevice = (terminalId: string) => {
+    setSelectedOtherTerminal(terminalId);
+    if (terminalId === 'ALL' || !mapRef.current) return;
+
+    const group = otherDeviceGroups.find((g) => g.terminalId === terminalId);
+    if (!group || group.logs.length === 0) return;
+
+    const latest = group.logs[group.logs.length - 1];
+    const lat = parseFloat(latest.latitude);
+    const lng = parseFloat(latest.longitude);
+    if (!isNaN(lat) && !isNaN(lng)) {
+      userInteractedRef.current = true;
+      hasFittedBoundsRef.current = true;
+      const zoomLevel = Math.max(mapRef.current.getZoom() || 6, 15);
+      mapRef.current.setView([lat, lng], zoomLevel, { animate: true });
+    }
+  };
+
+  // Render selected other device ID(s)' waypoints on map with hover tooltips
+  useEffect(() => {
+    if (!isClient) return;
+    const otherGroup = otherDevicesLayerGroupRef.current;
+    if (!otherGroup) return;
+
+    import('leaflet').then((L) => {
+      otherGroup.clearLayers();
+      if (!showOtherDevices || activeOtherDeviceGroups.length === 0) return;
+
+      activeOtherDeviceGroups.forEach((group) => {
+        const latLngs: [number, number][] = group.logs.map((log: any) => [
+          parseFloat(log.latitude),
+          parseFloat(log.longitude),
+        ]);
+
+        if (latLngs.length > 1) {
+          const pathLine = L.polyline(latLngs, {
+            color: group.color,
+            weight: 2.5,
+            opacity: 0.7,
+            dashArray: '4, 8',
+          });
+          otherGroup.addLayer(pathLine);
+        }
+
+        group.logs.forEach((log: any, index: number) => {
+          const lat = parseFloat(log.latitude);
+          const lng = parseFloat(log.longitude);
+          const waypointNum = index + 1;
+          const isLatest = index === group.logs.length - 1;
+          const gpsTime = formatGpsTimeToMalaysia12Hour(log);
+          const receivedTime = formatServerTimeToMalaysia12Hour(log);
+          const batteryInfo = getBatteryStats(log.battery_voltage);
+          const latLngStr = `${lat.toFixed(6)}, ${lng.toFixed(6)}`;
+          const googleMapsUrl = `https://www.google.com/maps?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
+
+          const icon = L.divIcon({
+            className: 'other-device-waypoint-badge',
+            html: `
+              <div style="
+                background-color: ${group.color};
+                color: #ffffff;
+                width: ${isLatest ? '28px' : '23px'};
+                height: ${isLatest ? '28px' : '23px'};
+                border-radius: 50%;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                font-weight: 700;
+                font-size: 10px;
+                opacity: 0.95;
+                box-shadow: 0 2px 6px rgba(0,0,0,0.35);
+                border: 2px solid #ffffff;
+                cursor: pointer;
+              ">
+                ${waypointNum}
+              </div>
+            `,
+            iconSize: isLatest ? [28, 28] : [23, 23],
+            iconAnchor: isLatest ? [14, 14] : [11.5, 11.5],
+          });
+
+          const tooltipHtml = `
+            <div style="font-size: 11px; line-height: 1.4;">
+              <div style="font-weight: 700; color: ${group.color};">
+                ${group.deviceName} <span style="color: #6b7280; font-weight: 500;">(${group.terminalId})</span>
+              </div>
+              <div>Waypoint #${waypointNum} ${isLatest ? '(Latest)' : ''}</div>
+              <div style="font-family: monospace;">${latLngStr}</div>
+              <div>Battery: ${batteryInfo.text}</div>
+              <div style="color: #16a34a; font-weight: 600;">GPS: ${gpsTime}</div>
+            </div>
+          `;
+
+          const popupHtml = `
+            <div style="font-size: 12px; min-width: 240px;">
+              <div style="font-weight: 700; font-size: 13px; margin-bottom: 5px; border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; color: ${group.color};">
+                ${group.deviceName} — Waypoint #${waypointNum} ${isLatest ? '(Latest)' : ''}
+              </div>
+              <table style="width: 100%; border-collapse: collapse;">
+                <tbody>
+                  <tr>
+                    <td style="padding: 2px 0; color: #6b7280; width: 38%;">Terminal ID:</td>
+                    <td style="padding: 2px 0; font-family: monospace; font-weight: 600;">${group.terminalId}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding: 2px 0; color: #6b7280;">Battery:</td>
+                    <td style="padding: 2px 0; font-weight: 600;">${batteryInfo.text}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding: 2px 0; color: #6b7280;">Coordinates:</td>
+                    <td style="padding: 2px 0; font-family: monospace; font-weight: 600;">${latLngStr}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding: 2px 0; color: #6b7280;">Received Time:</td>
+                    <td style="padding: 2px 0; font-family: monospace; font-size: 11px;">${receivedTime}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding: 2px 0; color: #6b7280;">GPS Time:</td>
+                    <td style="padding: 2px 0; font-family: monospace; font-size: 11px; color: #16a34a; font-weight: 700;">${gpsTime}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding: 2px 0; color: #6b7280; vertical-align: top;">Address:</td>
+                    <td style="padding: 2px 0; font-weight: 600;">${log.address || 'N/A'}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <div style="margin-top: 6px;">
+                <a href="${googleMapsUrl}" target="_blank" rel="noopener noreferrer" style="padding: 2px 6px; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 4px; text-decoration: none; font-size: 10px; color: #1d4ed8;">
+                  View on Map
+                </a>
+              </div>
+            </div>
+          `;
+
+          const marker = L.marker([lat, lng], { icon })
+            .bindTooltip(tooltipHtml, {
+              direction: 'top',
+              offset: [0, -10],
+              opacity: 0.96,
+            })
+            .bindPopup(popupHtml);
+
+          otherGroup.addLayer(marker);
+        });
+      });
+    });
+  }, [isClient, showOtherDevices, activeOtherDeviceGroups]);
 
   const allTerminalLogs = useMemo(() => {
     return devices
@@ -1277,6 +1489,42 @@ export default function AssetMap({
         ctx.fill();
         ctx.stroke();
         ctx.restore();
+      }
+
+      if (showOtherDevices && activeOtherDeviceGroups.length > 0) {
+        activeOtherDeviceGroups.forEach((group) => {
+          const pts = group.logs.map((log: any) =>
+            map.latLngToContainerPoint([parseFloat(log.latitude), parseFloat(log.longitude)])
+          );
+          if (pts.length > 1) {
+            ctx.save();
+            ctx.beginPath();
+            pts.forEach((p, idx) => {
+              if (idx === 0) ctx.moveTo(p.x, p.y);
+              else ctx.lineTo(p.x, p.y);
+            });
+            ctx.strokeStyle = group.color;
+            ctx.lineWidth = 2.5;
+            ctx.setLineDash([4, 8]);
+            ctx.stroke();
+            ctx.restore();
+          }
+          pts.forEach((p, idx) => {
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 10, 0, Math.PI * 2);
+            ctx.fillStyle = group.color;
+            ctx.fill();
+            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = '#ffffff';
+            ctx.stroke();
+
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 9px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(String(idx + 1), p.x, p.y);
+          });
+        });
       }
 
       if (terminalLogs.length > 0) {
@@ -1914,6 +2162,54 @@ export default function AssetMap({
             />
             <span>{isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}</span>
           </button>
+        </div>
+
+        <div className="absolute bottom-4 left-4 z-[20] flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowOtherDevices((prev) => !prev)}
+            disabled={otherDevicesCount === 0}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-lg shadow-lg border text-xs font-medium transition-all backdrop-blur cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+              showOtherDevices
+                ? 'bg-cyan-600/95 hover:bg-cyan-600 text-white border-cyan-300/50'
+                : 'bg-slate-900/90 hover:bg-slate-900 text-white border-white/20'
+            }`}
+            title="Show or hide waypoints from other device IDs"
+          >
+            <FontAwesomeIcon
+              icon={faLayerGroup}
+              className={`h-3.5 w-3.5 ${showOtherDevices ? 'text-white' : 'text-cyan-400'}`}
+            />
+            <span>
+              {showOtherDevices ? 'Hide Other Devices' : 'Show Other Devices'}
+              {otherDevicesCount > 0 ? ` (${otherDevicesCount})` : ''}
+            </span>
+          </button>
+
+          {showOtherDevices && otherDeviceGroups.length > 0 && (
+            <div className="flex items-center gap-2 bg-slate-900/90 text-white px-2.5 py-1.5 rounded-lg border border-white/20 backdrop-blur text-[11px] font-mono shadow-lg">
+              <span className="text-white/75">Hover Device:</span>
+              <select
+                value={selectedOtherTerminal}
+                onChange={(e) => handleSelectOtherDevice(e.target.value)}
+                className="bg-slate-800 text-white border border-white/20 rounded-md px-2 py-1 text-[11px] font-mono focus:outline-none focus:ring-1 focus:ring-cyan-400 cursor-pointer"
+                title="Choose which other device ID waypoints to display and hover"
+              >
+                <option value="ALL" className="bg-slate-900 text-white">
+                  All Other Devices ({otherDevicesCount})
+                </option>
+                {otherDeviceGroups.map((group) => (
+                  <option
+                    key={group.terminalId}
+                    value={group.terminalId}
+                    className="bg-slate-900 text-white"
+                  >
+                    {group.deviceName} ({group.terminalId}) — {group.logs.length} WPs
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </div>
 
         <button
