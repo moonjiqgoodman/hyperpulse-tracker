@@ -155,18 +155,18 @@ export default function Sidebar({
     );
     if (deviceLogs.length <= 1) return 'First msg';
 
-    const timestamps = deviceLogs
-      .map((d) => getNormalizedDate(d.timestamp_my || d.recorded_at).getTime())
+    const receivedTimestamps = deviceLogs
+      .map((d) => getNormalizedDate(d.timestamp_my).getTime())
       .filter((t) => !isNaN(t) && t > 0)
       .sort((a, b) => a - b);
 
-    if (timestamps.length < 2) return '1 msg';
+    if (receivedTimestamps.length < 2) return '1 msg';
 
     let totalDiffMs = 0;
-    for (let i = 1; i < timestamps.length; i++) {
-      totalDiffMs += timestamps[i] - timestamps[i - 1];
+    for (let i = 1; i < receivedTimestamps.length; i++) {
+      totalDiffMs += receivedTimestamps[i] - receivedTimestamps[i - 1];
     }
-    const avgDiffMs = totalDiffMs / (timestamps.length - 1);
+    const avgDiffMs = totalDiffMs / (receivedTimestamps.length - 1);
     const avgDiffMins = Math.round(avgDiffMs / (1000 * 60));
     const avgDiffHours = avgDiffMs / (1000 * 60 * 60);
 
@@ -216,7 +216,7 @@ export default function Sidebar({
         <div className="p-4 border-b border-border flex flex-col gap-3">
           <div className="flex flex-col items-center justify-center text-center gap-1.5 relative">
             <span className="absolute right-0 top-0 text-[9px] font-mono px-1.5 py-0.5 rounded bg-muted text-muted-foreground border border-border">
-              v1.0
+              v1.2
             </span>
 
             <div className="relative w-36 h-8 flex items-center justify-center mt-1">
@@ -339,7 +339,7 @@ export default function Sidebar({
                     </div>
                     <div
                       className="flex items-center gap-1 text-primary justify-end font-medium"
-                      title="Message Interval"
+                      title="Average Payload Receive Interval"
                     >
                       <FontAwesomeIcon icon={faClock} className="h-2.5 w-2.5" />
                       <span>{frequencyText}</span>

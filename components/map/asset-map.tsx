@@ -424,6 +424,34 @@ export default function AssetMap({
     return getNormalizedDate(log?.timestamp_my).getTime();
   };
 
+  const getTimeGapText = (log: any): string => {
+    const rawTransmit = log?.recorded_at !== undefined && log?.recorded_at !== null ? log.recorded_at : log?.time;
+    const rawReceive = log?.timestamp_my;
+    if (!rawTransmit || !rawReceive) return 'N/A';
+
+    const transmitMs = getNormalizedDate(rawTransmit).getTime();
+    const receiveMs = getNormalizedDate(rawReceive).getTime();
+    if (isNaN(transmitMs) || isNaN(receiveMs) || transmitMs <= 0 || receiveMs <= 0) return 'N/A';
+
+    const diffMs = Math.abs(receiveMs - transmitMs);
+    const totalMinutes = Math.floor(diffMs / (1000 * 60));
+
+    if (totalMinutes < 1) return '< 1 min';
+
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+
+    if (hours === 0) {
+      return `${minutes} ${minutes === 1 ? 'min' : 'mins'}`;
+    }
+
+    if (minutes === 0) {
+      return `${hours} ${hours === 1 ? 'hr' : 'hrs'}`;
+    }
+
+    return `${hours} ${hours === 1 ? 'hr' : 'hrs'} ${minutes} ${minutes === 1 ? 'min' : 'mins'}`;
+  };
+
   const getServerTimeAgo = (timestampMy: string) => {
     if (!timestampMy) return 'Unknown';
     try {
@@ -748,6 +776,7 @@ export default function AssetMap({
 
         const gpsTime = formatGpsTimeToMalaysia12Hour(log);
         const receivedTime = formatServerTimeToMalaysia12Hour(log);
+        const timeGapText = getTimeGapText(log);
         const batteryInfo = getBatteryStats(log.battery_voltage);
         const elevationStr = log.elevation !== null && log.elevation !== undefined ? `${log.elevation} m` : 'N/A';
         const tempStr = log.temperature !== null && log.temperature !== undefined ? `${log.temperature} °C` : 'N/A';
@@ -822,6 +851,10 @@ export default function AssetMap({
               <tr>
                 <td style="padding: 2px 0; color: #6b7280; font-weight: 600;">Received Time:</td>
                 <td style="padding: 2px 0; font-weight: 600; font-family: monospace; font-size: 11px;">${receivedTime}</td>
+              </tr>
+              <tr>
+                <td style="padding: 2px 0; color: #6b7280; font-weight: 600;">Time Gap:</td>
+                <td style="padding: 2px 0; font-weight: 700; color: #d97706; font-family: monospace; font-size: 11px;">${timeGapText}</td>
               </tr>
               <tr>
                 <td style="padding: 2px 0; color: #6b7280; vertical-align: top; font-weight: bold;">Address:</td>
