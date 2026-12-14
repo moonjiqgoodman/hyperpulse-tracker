@@ -4,6 +4,19 @@ import mqtt from 'mqtt';
 
 type QosLevel = 0 | 1 | 2;
 
+const TABLE_NAME = 'telemetry_logs';
+
+const REASON_DESCRIPTIONS: Record<number, string> = {
+  0: 'The first message sent after boot. Triggered ~60 seconds after startup.',
+  1: 'Stationary interval elapsed: the device has been stationary for the configured stationary interval.',
+  2: 'Movement started: the device was stationary, and movement has now been detected.',
+  3: 'Movement stopped: the device was in motion and has since stopped.',
+  4: 'Movement interval elapsed: The device was in motion and remains in motion.',
+  5: 'Reserved for future use.',
+  6: 'The device has been tampered with. Sent once when tamper is first detected.',
+  7: 'Alert interval elapsed: an ongoing report while the device remains in the alerted state.',
+};
+
 const pool = mysql.createPool({
   host: process.env.DB_HOST || 'localhost',
   user: process.env.DB_USER || 'root',
@@ -84,6 +97,13 @@ function isPointInPolygon(lat: number, lng: number, ring: [number, number][]): b
 function normalizeQos(value: unknown): QosLevel {
   const num = Number(value);
   return num === 0 || num === 2 ? num : 1;
+}
+
+function parseReasonCode(rawReason: any): number | null {
+  if (rawReason === undefined || rawReason === null || rawReason === '') return null;
+  const num = Number(rawReason);
+  if (!Number.isInteger(num) || num < 0) return null;
+  return num;
 }
 
 async function getActiveZoneRing(): Promise<[number, number][]> {
@@ -243,6 +263,18 @@ export async function POST(request: Request) {
         ? parseFloat(dataObj.battery_voltage)
         : null;
 
+    const rawReason =
+      dataObj?.reason ??
+      dataObj?.Reason ??
+      packet?.Reason ??
+      packet?.reason ??
+      parsedData?.Reason ??
+      parsedData?.reason ??
+      null;
+    const reason = parseReasonCode(rawReason);
+    const reasonDescription =
+      reason !== null ? REASON_DESCRIPTIONS[reason] || `Unknown reason (${reason})` : null;
+
     const currentAddress = await getAddressFromCoords(lat, lng);
 
     const gpsTimeSec = dataObj?.time;
@@ -271,17 +303,19 @@ export async function POST(request: Request) {
     const timestampMy = formatToMytSqlString(serverEpochMs);
 
     const query = `
-      INSERT INTO telemetry_logs (
+      INSERT INTO ${TABLE_NAME} (
         terminal_id,
         latitude,
         longitude,
         elevation,
         temperature,
-        address,
         battery_voltage,
+        reason,
+        reason_description,
+        address,
         recorded_at,
         timestamp_my
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
 
     await pool.execute(query, [
@@ -290,14 +324,16 @@ export async function POST(request: Request) {
       lng,
       elevation,
       temperature,
-      currentAddress,
       batteryVoltage,
+      reason,
+      reasonDescription,
+      currentAddress,
       recordedAtMyt,
       timestampMy,
     ]);
 
     console.log(
-      `DB saved for ${terminalId} -> Lat: ${lat}, Lng: ${lng}, GPS Time (MYT): ${recordedAtMyt}, Server Time (MYT): ${timestampMy}`
+      `DB saved to ${TABLE_NAME} for ${terminalId} -> Lat: ${lat}, Lng: ${lng}, Reason: ${reason}, GPS Time (MYT): ${recordedAtMyt}, Server Time (MYT): ${timestampMy}`
     );
 
     // Background Geofence Check -> MQTT Siren Alarm
@@ -320,12 +356,15 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         status: 'success',
+        table: TABLE_NAME,
         terminalId,
         latitude: lat,
         longitude: lng,
         elevation,
         temperature,
         batteryVoltage,
+        reason,
+        reasonDescription,
         recordedAt: recordedAtMyt,
         timestampMy,
       },
@@ -347,7 +386,7 @@ export async function GET(request: Request) {
 
     if (terminalId) {
       const [rows] = await pool.execute(
-        `SELECT * FROM telemetry_logs
+        `SELECT * FROM ${TABLE_NAME}
          WHERE terminal_id = ?
            AND latitude <> 0
            AND longitude <> 0
@@ -358,7 +397,7 @@ export async function GET(request: Request) {
     }
 
     const [rows] = await pool.execute(
-      `SELECT * FROM telemetry_logs
+      `SELECT * FROM ${TABLE_NAME}
        WHERE latitude <> 0
          AND longitude <> 0
        ORDER BY id ASC`
@@ -379,9 +418,9 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ error: 'Missing terminal_id' }, { status: 400 });
     }
 
-    await pool.execute('DELETE FROM telemetry_logs WHERE terminal_id = ?', [terminalId]);
+    await pool.execute(`DELETE FROM ${TABLE_NAME} WHERE terminal_id = ?`, [terminalId]);
     return NextResponse.json(
-      { status: 'success', message: `Deleted logs for ${terminalId}` },
+      { status: 'success', message: `Deleted logs for ${terminalId} from ${TABLE_NAME}` },
       { status: 200 }
     );
   } catch (error) {

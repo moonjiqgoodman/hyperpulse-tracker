@@ -788,6 +788,7 @@ export default function AssetMap({
         const copyTextVal = `${latLngStr}, ${gpsTime}`;
         const copyKeyId = `waypoint-${waypointNumber}`;
         const isCopied = copiedKey === copyKeyId;
+        const googleMapsUrl = `https://www.google.com/maps?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
 
         const zoneStatusHtml =
           activePolygonRing.length >= 3
@@ -863,10 +864,15 @@ export default function AssetMap({
               <tr>
                 <td style="padding: 6px 0 2px 0; color: #6b7280; border-top: 1px solid #e5e7eb; font-weight: bold; vertical-align: middle;">GPS Time:</td>
                 <td style="padding: 6px 0 2px 0; border-top: 1px solid #e5e7eb; font-weight: bold; color: #16a34a; font-family: monospace; font-size: 11px; vertical-align: middle;">
-                  <span id="seen-text-${waypointNumber}">${copyTextVal}</span>
-                  <button id="copy-btn-${waypointNumber}" style="margin-left: 6px; padding: 2px 6px; background: #f3f4f6; border: 1px solid #d1d5db; border-radius: 4px; cursor: pointer; font-size: 10px; font-family: inherit; color: #000000;">
-                    ${isCopied ? 'Copied' : 'Copy'}
-                  </button>
+                  <div id="seen-text-${waypointNumber}">${copyTextVal}</div>
+                  <div style="margin-top: 4px; display: flex; align-items: center; gap: 6px;">
+                    <button id="copy-btn-${waypointNumber}" style="padding: 2px 6px; background: #f3f4f6; border: 1px solid #d1d5db; border-radius: 4px; cursor: pointer; font-size: 10px; font-family: inherit; color: #000000;">
+                      ${isCopied ? 'Copied' : 'Copy'}
+                    </button>
+                    <a href="${googleMapsUrl}" target="_blank" rel="noopener noreferrer" style="padding: 2px 6px; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 4px; text-decoration: none; font-size: 10px; font-family: inherit; color: #1d4ed8;">
+                      View on Map
+                    </a>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -1283,7 +1289,7 @@ export default function AssetMap({
       'Battery (%)',
       'GPS Time (Transmit)',
       'Received Time (Server)',
-      'Gap (Hours)',
+      'Time Gap',
       'Address',
     ];
 
@@ -1303,23 +1309,7 @@ export default function AssetMap({
       const batt = log.battery_voltage !== null && log.battery_voltage !== undefined ? `${getBatteryStats(log.battery_voltage).percent}%` : 'N/A';
       const gpsTime = formatGpsTimeToMalaysia12Hour(log);
       const receivedTime = formatServerTimeToMalaysia12Hour(log);
-
-      let gapHours = 'N/A';
-      try {
-        const rawTransmit = log.recorded_at !== undefined && log.recorded_at !== null ? log.recorded_at : log.time;
-        const rawReceive = log.timestamp_my;
-        if (rawTransmit && rawReceive) {
-          const transmitMs = getNormalizedDate(rawTransmit).getTime();
-          const receiveMs = getNormalizedDate(rawReceive).getTime();
-
-          if (!isNaN(transmitMs) && !isNaN(receiveMs) && transmitMs > 0 && receiveMs > 0) {
-            const diffMs = receiveMs - transmitMs;
-            gapHours = (diffMs / (1000 * 60 * 60)).toFixed(2);
-          }
-        }
-      } catch {
-        gapHours = 'N/A';
-      }
+      const timeGap = getTimeGapText(log);
 
       const addr = `"${(log.address || '').replace(/"/g, '""')}"`;
 
@@ -1337,7 +1327,7 @@ export default function AssetMap({
         batt,
         `"${gpsTime}"`,
         `"${receivedTime}"`,
-        gapHours,
+        `"${timeGap}"`,
         addr,
       ].join(',');
     });
