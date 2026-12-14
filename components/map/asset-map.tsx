@@ -170,6 +170,7 @@ export default function AssetMap({
   const polylineRef = useRef<any | null>(null);
   const animatedPolylineRef = useRef<any | null>(null);
   const hasFittedBoundsRef = useRef(false);
+  const userInteractedRef = useRef(false);
   const prevSelectedDeviceRef = useRef(selectedDevice);
   const lastAlarmStateRef = useRef<Record<string, boolean>>({});
 
@@ -289,6 +290,7 @@ export default function AssetMap({
   if (prevSelectedDeviceRef.current !== selectedDevice) {
     prevSelectedDeviceRef.current = selectedDevice;
     hasFittedBoundsRef.current = false;
+    userInteractedRef.current = false;
     setIsPlaying(false);
     setCurrentPlaybackIndex(null);
     if (playbackTimerRef.current) clearInterval(playbackTimerRef.current);
@@ -532,6 +534,19 @@ export default function AssetMap({
         scrollWheelZoom: true,
       });
 
+      const markManualInteraction = () => {
+        userInteractedRef.current = true;
+        hasFittedBoundsRef.current = true;
+        setIsPlaying(false);
+      };
+
+      map.on('dragstart', markManualInteraction);
+      map.on('zoomstart', () => {
+        if (!mapRef.current) return;
+        userInteractedRef.current = true;
+        hasFittedBoundsRef.current = true;
+      });
+
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 22,
         maxNativeZoom: 19,
@@ -670,32 +685,10 @@ export default function AssetMap({
 
   useEffect(() => {
     hasFittedBoundsRef.current = false;
+    userInteractedRef.current = false;
     setIsPlaying(false);
     setCurrentPlaybackIndex(null);
   }, [startDateTime, endDateTime]);
-
-  const handlePresetChange = (value: string) => {
-    setRangePreset(value);
-    if (value === 'ALL') {
-      setStartDateTime('');
-      setEndDateTime('');
-      return;
-    }
-    if (value === 'CUSTOM') {
-      return;
-    }
-    const hours = Number(value);
-    if (!isNaN(hours) && hours > 0) {
-      const latestMs =
-        allTerminalLogs.length > 0
-          ? getGpsSortTime(allTerminalLogs[allTerminalLogs.length - 1])
-          : Date.now();
-      const end = new Date(latestMs);
-      const start = new Date(latestMs - hours * 60 * 60 * 1000);
-      setStartDateTime(toMytInputValue(start));
-      setEndDateTime(toMytInputValue(end));
-    }
-  };
 
   useEffect(() => {
     if (!isClient) return;
@@ -754,6 +747,7 @@ export default function AssetMap({
         const deviceName = getDeviceName(log.terminal_id);
 
         const gpsTime = formatGpsTimeToMalaysia12Hour(log);
+        const receivedTime = formatServerTimeToMalaysia12Hour(log);
         const batteryInfo = getBatteryStats(log.battery_voltage);
         const elevationStr = log.elevation !== null && log.elevation !== undefined ? `${log.elevation} m` : 'N/A';
         const tempStr = log.temperature !== null && log.temperature !== undefined ? `${log.temperature} °C` : 'N/A';
@@ -826,6 +820,10 @@ export default function AssetMap({
                 <td style="padding: 2px 0; font-weight: 600;">${log.reason !== undefined ? `${log.reason} ${reasonDesc}` : 'N/A'}</td>
               </tr>
               <tr>
+                <td style="padding: 2px 0; color: #6b7280; font-weight: 600;">Received Time:</td>
+                <td style="padding: 2px 0; font-weight: 600; font-family: monospace; font-size: 11px;">${receivedTime}</td>
+              </tr>
+              <tr>
                 <td style="padding: 2px 0; color: #6b7280; vertical-align: top; font-weight: bold;">Address:</td>
                 <td style="padding: 2px 0; font-weight: bold; line-height: 1.3;">${log.address || 'N/A'}</td>
               </tr>
@@ -896,6 +894,8 @@ export default function AssetMap({
         const marker = L.marker([lat, lng], { icon: customIcon }).bindPopup(popupContent);
 
         marker.on('click', () => {
+          userInteractedRef.current = true;
+          hasFittedBoundsRef.current = true;
           const mapInstance = mapRef.current;
           if (mapInstance) {
             const targetPoint = mapInstance.project([lat, lng], 20).subtract([0, 100]);
@@ -908,7 +908,7 @@ export default function AssetMap({
         markersRef.current[waypointNumber] = marker;
       });
 
-      if (latLngs.length > 0 && !hasFittedBoundsRef.current) {
+      if (latLngs.length > 0 && !hasFittedBoundsRef.current && !userInteractedRef.current) {
         map.fitBounds(dashedPolyline.getBounds(), { padding: [50, 50] });
         hasFittedBoundsRef.current = true;
       }
@@ -976,11 +976,36 @@ export default function AssetMap({
     }
   }, [currentPlaybackIndex, terminalLogs]);
 
+  const handlePresetChange = (value: string) => {
+    setRangePreset(value);
+    if (value === 'ALL') {
+      setStartDateTime('');
+      setEndDateTime('');
+      return;
+    }
+    if (value === 'CUSTOM') {
+      return;
+    }
+    const hours = Number(value);
+    if (!isNaN(hours) && hours > 0) {
+      const latestMs =
+        allTerminalLogs.length > 0
+          ? getGpsSortTime(allTerminalLogs[allTerminalLogs.length - 1])
+          : Date.now();
+      const end = new Date(latestMs);
+      const start = new Date(latestMs - hours * 60 * 60 * 1000);
+      setStartDateTime(toMytInputValue(start));
+      setEndDateTime(toMytInputValue(end));
+    }
+  };
+
   const togglePlayAnimation = () => {
     if (isPlaying) {
       setIsPlaying(false);
       if (popupTimeoutRef.current) clearTimeout(popupTimeoutRef.current);
     } else {
+      userInteractedRef.current = true;
+      hasFittedBoundsRef.current = true;
       if (currentPlaybackIndex === null || currentPlaybackIndex >= terminalLogs.length - 1) {
         setCurrentPlaybackIndex(0);
       }
@@ -989,6 +1014,8 @@ export default function AssetMap({
   };
 
   const resetPlayAnimation = () => {
+    userInteractedRef.current = true;
+    hasFittedBoundsRef.current = true;
     setIsPlaying(false);
     setCurrentPlaybackIndex(0);
     if (popupTimeoutRef.current) clearTimeout(popupTimeoutRef.current);
@@ -1178,6 +1205,8 @@ export default function AssetMap({
   const tempAnimClass = tempNum > 40 ? 'text-destructive font-bold animate-pulse' : tempNum > 30 ? 'text-amber-500 font-semibold' : 'text-amber-400';
 
   const handleZoomToWaypoint = (waypointNum: number, lat: number, lng: number) => {
+    userInteractedRef.current = true;
+    hasFittedBoundsRef.current = true;
     setIsPlaying(false);
     setCurrentPlaybackIndex(waypointNum - 1);
     if (popupTimeoutRef.current) clearTimeout(popupTimeoutRef.current);
@@ -1198,6 +1227,8 @@ export default function AssetMap({
     const map = mapRef.current;
     const polyline = polylineRef.current;
     if (map && polyline) {
+      userInteractedRef.current = false;
+      hasFittedBoundsRef.current = true;
       map.fitBounds(polyline.getBounds(), { padding: [50, 50], animate: true });
     }
   };
@@ -1481,7 +1512,7 @@ export default function AssetMap({
                       ? 'bg-primary/10 border-primary ring-2 ring-primary/30'
                       : 'bg-background hover:bg-muted/80 border-border'
                   }`}
-                  title={`Focus on Waypoint #${waypointNum}${isOutside ? ' (Outside Active Zone)' : ''}\n${distanceTitle}\nGPS Time: ${gpsTimeMyt}\nTransmitted: ${fullTransmitMyt}`}
+                  title={`Focus on Waypoint #${waypointNum}${isOutside ? ' (Outside Active Zone)' : ''}\n${distanceTitle}\nGPS Time: ${gpsTimeMyt}\nReceived: ${fullTransmitMyt}`}
                 >
                   <span className="relative h-6 w-6 flex items-center justify-center shrink-0">
                     {isOutside && (
