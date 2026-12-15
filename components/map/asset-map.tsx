@@ -73,7 +73,7 @@ const OTHER_DEVICE_COLORS = [
   '#84cc16',
 ];
 
-const REASON_NUMBERS = [1, 2, 3, 4, 5, 6, 7] as const;
+const REASON_NUMBERS = [0, 1, 2, 3, 4, 5, 6, 7] as const;
 
 const MESSAGE_REASONS: Record<number, string> = {
   0: 'The first message sent after boot. Triggered ~60 seconds after startup.',
@@ -388,7 +388,7 @@ export default function AssetMap({
   // Gap point chart metric mode ('TIME' or 'KM')
   const [gapMode, setGapMode] = useState<GapMetricMode>('TIME');
 
-  // Reason filter state (null = All, or 1..7)
+  // Reason filter state (null = All, or 0..7)
   const [selectedReason, setSelectedReason] = useState<number | null>(null);
 
   // Other device selector state ('ALL' or a specific terminal_id)
@@ -1155,7 +1155,7 @@ export default function AssetMap({
       .sort((a: any, b: any) => getGpsSortTime(a) - getGpsSortTime(b));
   }, [devices, targetTerminal]);
 
-  // Date-range filtered logs (used for Reason 1-7 counts and base list)
+  // Date-range filtered logs (used for Reason 0-7 counts and base list)
   const dateFilteredLogs = useMemo(() => {
     const startMs = startDateTime ? getNormalizedDate(startDateTime).getTime() : null;
     const endMs = endDateTime ? getNormalizedDate(endDateTime).getTime() + 59999 : null;
@@ -1168,13 +1168,13 @@ export default function AssetMap({
     });
   }, [allTerminalLogs, startDateTime, endDateTime]);
 
-  // Count of waypoints per Reason 1-7 within current date range
+  // Count of waypoints per Reason 0-7 within current date range
   const reasonCounts = useMemo(() => {
-    const counts: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0 };
+    const counts: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0 };
     dateFilteredLogs.forEach((log: any) => {
       if (log.reason !== undefined && log.reason !== null && log.reason !== '') {
         const r = Number(log.reason);
-        if (r >= 1 && r <= 7) {
+        if (r >= 0 && r <= 7) {
           counts[r] = (counts[r] || 0) + 1;
         }
       }
@@ -1182,7 +1182,7 @@ export default function AssetMap({
     return counts;
   }, [dateFilteredLogs]);
 
-  // Filtered waypoints based on Date & Time Filter + Selected Reason (1-7)
+  // Filtered waypoints based on Date & Time Filter + Selected Reason (0-7)
   const terminalLogs = useMemo(() => {
     if (selectedReason === null) return dateFilteredLogs;
     return dateFilteredLogs.filter((log: any) => {
@@ -2658,7 +2658,7 @@ export default function AssetMap({
               )}
             </div>
 
-            {/* Reason 1–7 Selector Bar on Map */}
+            {/* Reason 0–7 Selector Bar on Map */}
             <div className="flex flex-wrap items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-950/60 hover:bg-slate-950/75 text-white border border-white/15 backdrop-blur-md shadow-lg text-xs transition-colors w-fit">
               <span className="font-mono text-[11px] font-semibold text-white mr-0.5">
                 Reason:
@@ -2666,7 +2666,7 @@ export default function AssetMap({
               <button
                 type="button"
                 onClick={() => setSelectedReason(null)}
-                title="Show all reasons"
+                title="Show all reasons (0–7)"
                 className={`px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold border transition-colors cursor-pointer ${
                   selectedReason === null
                     ? 'bg-amber-500 text-slate-950 border-amber-400 font-bold'
