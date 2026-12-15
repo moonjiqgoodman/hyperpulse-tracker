@@ -149,6 +149,26 @@ export default function Sidebar({
     }
   };
 
+  const getAfterPreviousText = (terminalId: string) => {
+    const timestamps = devices
+      .filter((d) => String(d.terminal_id).trim() === String(terminalId).trim())
+      .map((d) => getLatestTimestampMs(d))
+      .filter((t) => t > 0)
+      .sort((a, b) => a - b);
+
+    if (timestamps.length < 2) return null;
+
+    const diffMs = Math.max(0, timestamps[timestamps.length - 1] - timestamps[timestamps.length - 2]);
+    const diffSecs = Math.round(diffMs / 1000);
+    if (diffSecs < 60) return `after ${diffSecs}s`;
+
+    const diffMins = Math.round(diffMs / (1000 * 60));
+    if (diffMins < 60) return `after ${diffMins}m`;
+
+    const diffHours = diffMs / (1000 * 60 * 60);
+    return `after ${diffHours.toFixed(1)}h`;
+  };
+
   const getDeviceFrequencyInfo = (terminalId: string) => {
     const deviceLogs = devices.filter(
       (d) => String(d.terminal_id).trim() === String(terminalId).trim()
@@ -262,6 +282,7 @@ export default function Sidebar({
               const malaysiaTimeText = formatServerTimeToMalaysia(device);
               const friendlyName = deviceNames[device.terminal_id];
               const frequencyText = getDeviceFrequencyInfo(device.terminal_id);
+              const afterPreviousText = getAfterPreviousText(device.terminal_id);
 
               const elevationVal =
                 device.elevation !== null && device.elevation !== undefined
@@ -350,6 +371,11 @@ export default function Sidebar({
                     <span>{malaysiaTimeText}</span>
                     <span className="uppercase tracking-wider opacity-75">GMT+8</span>
                   </div>
+                  {afterPreviousText && (
+                    <div className="text-[9px] font-mono text-muted-foreground/80 mt-0.5">
+                      {afterPreviousText}
+                    </div>
+                  )}
                 </div>
               );
             })
