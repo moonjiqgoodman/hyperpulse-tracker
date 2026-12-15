@@ -536,45 +536,57 @@ export default function AssetMap({
     return getNormalizedDate(log?.timestamp_my).getTime();
   };
 
+  const getPayloadEpochMs = (log: any): number => {
+    const gpsMs = getGpsSortTime(log);
+    if (!isNaN(gpsMs) && gpsMs > 0) return gpsMs;
+    const recvMs = getNormalizedDate(log?.timestamp_my).getTime();
+    return !isNaN(recvMs) && recvMs > 0 ? recvMs : 0;
+  };
+
   /**
-   * Exact Time Gap between Received Time (timestamp_my) and GPS Time (recorded_at / time)
+   * Time Gap between previous payload (prevLog) and current/latest payload (currLog).
+   * Example: 14/12 2:36pm -> 15/12 2:36pm => "1d" (or "1d 2h 30m")
    */
-  const getReceivedVsGpsGap = (log: any): { text: string; minutes: number | null } => {
-    const rawGps =
-      log?.recorded_at !== undefined && log?.recorded_at !== null && log?.recorded_at !== ''
-        ? log.recorded_at
-        : log?.time;
-    const rawReceive = log?.timestamp_my;
-    if (!rawGps || !rawReceive) return { text: 'N/A', minutes: null };
-
-    const gpsMs = getNormalizedDate(rawGps).getTime();
-    const receiveMs = getNormalizedDate(rawReceive).getTime();
-    if (isNaN(gpsMs) || isNaN(receiveMs) || gpsMs <= 0 || receiveMs <= 0) {
-      return { text: 'N/A', minutes: null };
+  const getPayloadTimeGap = (
+    prevLog: any | null | undefined,
+    currLog: any | null | undefined
+  ): { text: string; minutes: number | null; daysDecimal: number | null } => {
+    if (!prevLog || !currLog) {
+      return { text: 'Start (N/A)', minutes: null, daysDecimal: null };
     }
 
-    const diffMs = receiveMs - gpsMs;
-    const absMs = Math.abs(diffMs);
-    const totalSeconds = Math.round(absMs / 1000);
-    const minutesDecimal = Number((absMs / (1000 * 60)).toFixed(2));
-
-    if (totalSeconds === 0) {
-      return { text: '0 secs', minutes: 0 };
+    const prevMs = getPayloadEpochMs(prevLog);
+    const currMs = getPayloadEpochMs(currLog);
+    if (prevMs <= 0 || currMs <= 0) {
+      return { text: 'N/A', minutes: null, daysDecimal: null };
     }
 
-    const hours = Math.floor(totalSeconds / 3600);
+    const diffMs = Math.max(0, currMs - prevMs);
+    const totalSeconds = Math.floor(diffMs / 1000);
+    const minutesDecimal = Number((diffMs / (1000 * 60)).toFixed(2));
+    const daysDecimal = Number((diffMs / (1000 * 60 * 60 * 24)).toFixed(4));
+
+    if (totalSeconds < 60) {
+      return {
+        text: `${totalSeconds} ${totalSeconds === 1 ? 'sec' : 'secs'}`,
+        minutes: minutesDecimal,
+        daysDecimal,
+      };
+    }
+
+    const days = Math.floor(totalSeconds / 86400);
+    const hours = Math.floor((totalSeconds % 86400) / 3600);
     const minutes = Math.floor((totalSeconds % 3600) / 60);
-    const seconds = totalSeconds % 60;
 
     const parts: string[] = [];
-    if (hours > 0) parts.push(`${hours} ${hours === 1 ? 'hr' : 'hrs'}`);
-    if (minutes > 0) parts.push(`${minutes} ${minutes === 1 ? 'min' : 'mins'}`);
-    if (seconds > 0) parts.push(`${seconds} ${seconds === 1 ? 'sec' : 'secs'}`);
+    if (days > 0) parts.push(`${days}d`);
+    if (hours > 0) parts.push(`${hours}h`);
+    if (minutes > 0) parts.push(`${minutes}m`);
 
-    const signPrefix = diffMs < 0 ? '-' : '';
     return {
-      text: `${signPrefix}${parts.join(' ')}`,
-      minutes: diffMs < 0 ? -minutesDecimal : minutesDecimal,
+      text: parts.join(' ') || '0m',
+      minutes: minutesDecimal,
+      daysDecimal,
     };
   };
 
@@ -859,7 +871,8 @@ export default function AssetMap({
           const isLatest = index === group.logs.length - 1;
           const gpsTime = formatGpsTimeToMalaysia12Hour(log);
           const receivedTime = formatServerTimeToMalaysia12Hour(log);
-          const timeGapInfo = getReceivedVsGpsGap(log);
+          const prevLog = index > 0 ? group.logs[index - 1] : null;
+          const timeGapInfo = getPayloadTimeGap(prevLog, log);
           const batteryInfo = getBatteryStats(log.battery_voltage);
           const latLngStr = `${lat.toFixed(6)}, ${lng.toFixed(6)}`;
           const googleMapsUrl = `https://www.google.com/maps?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
@@ -899,7 +912,7 @@ export default function AssetMap({
               <div style="font-family: monospace;">${latLngStr}</div>
               <div>Battery: ${batteryInfo.text}</div>
               <div style="color: #16a34a; font-weight: 600;">GPS: ${gpsTime}</div>
-              <div style="color: #d97706; font-weight: 600;">Gap: ${timeGapInfo.text}</div>
+              <div style="color: #d97706; font-weight: 600;">Time Gap: ${timeGapInfo.text}</div>
             </div>
           `;
 
@@ -1041,6 +1054,13 @@ export default function AssetMap({
     });
   }, [terminalLogs]);
 
+  const payloadTimeGaps = useMemo(() => {
+    return terminalLogs.map((log: any, idx: number) => {
+      const prevLog = idx > 0 ? terminalLogs[idx - 1] : null;
+      return getPayloadTimeGap(prevLog, log);
+    });
+  }, [terminalLogs]);
+
   useEffect(() => {
     hasFittedBoundsRef.current = false;
     userInteractedRef.current = false;
@@ -1096,6 +1116,11 @@ export default function AssetMap({
         const waypointNumber = index + 1;
         const isOutside = Boolean(outsideFlags[index]);
         const distInfo = distanceMetrics[index] || { legKm: 0, cumulativeKm: 0 };
+        const timeGapInfo = payloadTimeGaps[index] || {
+          text: 'Start (N/A)',
+          minutes: null,
+          daysDecimal: null,
+        };
 
         const markerColor = isOutside
           ? '#ef4444'
@@ -1106,7 +1131,6 @@ export default function AssetMap({
 
         const gpsTime = formatGpsTimeToMalaysia12Hour(log);
         const receivedTime = formatServerTimeToMalaysia12Hour(log);
-        const timeGapInfo = getReceivedVsGpsGap(log);
         const batteryInfo = getBatteryStats(log.battery_voltage);
         const elevationStr =
           log.elevation !== null && log.elevation !== undefined ? `${log.elevation} m` : 'N/A';
@@ -1135,6 +1159,11 @@ export default function AssetMap({
           index === 0
             ? 'Start point (0.00 km)'
             : `${formatKm(distInfo.legKm)} (from #${waypointNumber - 1})`;
+
+        const timeGapDetailText =
+          index === 0
+            ? 'Start point (no previous payload)'
+            : `${timeGapInfo.text} (since #${waypointNumber - 1})`;
 
         const popupContent = document.createElement('div');
         popupContent.style.fontSize = '12px';
@@ -1168,6 +1197,10 @@ export default function AssetMap({
                 <td style="padding: 2px 0; font-weight: 600;">${formatKm(distInfo.cumulativeKm)}</td>
               </tr>
               <tr>
+                <td style="padding: 2px 0; color: #6b7280;">Time Gap:</td>
+                <td style="padding: 2px 0; font-weight: 700; color: #d97706; font-family: monospace; font-size: 11px;">${timeGapDetailText}</td>
+              </tr>
+              <tr>
                 <td style="padding: 2px 0; color: #6b7280;">Coordinates:</td>
                 <td style="padding: 2px 0; font-family: monospace; font-weight: 600;">${latLngStr}</td>
               </tr>
@@ -1184,27 +1217,18 @@ export default function AssetMap({
                 <td style="padding: 2px 0; font-weight: 600;">${hasReason ? `${log.reason} ${reasonDesc}` : 'N/A'}</td>
               </tr>
               <tr>
+                <td style="padding: 2px 0; color: #6b7280; font-weight: 600;">Received Time:</td>
+                <td style="padding: 2px 0; font-weight: 600; font-family: monospace; font-size: 11px;">${receivedTime}</td>
+              </tr>
+              <tr>
                 <td style="padding: 2px 0; color: #6b7280; vertical-align: top; font-weight: bold;">Address:</td>
                 <td style="padding: 2px 0; font-weight: bold; line-height: 1.3;">${log.address || 'N/A'}</td>
               </tr>
               <tr>
-                <td style="padding: 6px 0 2px 0; color: #6b7280; border-top: 1px solid #e5e7eb; font-weight: 600;">Received Time:</td>
-                <td style="padding: 6px 0 2px 0; border-top: 1px solid #e5e7eb; font-weight: 600; font-family: monospace; font-size: 11px;">${receivedTime}</td>
-              </tr>
-              <tr>
-                <td style="padding: 2px 0; color: #6b7280; font-weight: bold; vertical-align: top;">GPS Time:</td>
-                <td style="padding: 2px 0; font-weight: bold; color: #16a34a; font-family: monospace; font-size: 11px; vertical-align: middle;">
+                <td style="padding: 6px 0 2px 0; color: #6b7280; border-top: 1px solid #e5e7eb; font-weight: bold; vertical-align: middle;">GPS Time:</td>
+                <td style="padding: 6px 0 2px 0; border-top: 1px solid #e5e7eb; font-weight: bold; color: #16a34a; font-family: monospace; font-size: 11px; vertical-align: middle;">
                   <div id="seen-text-${waypointNumber}">${copyTextVal}</div>
-                </td>
-              </tr>
-              <tr>
-                <td style="padding: 2px 0; color: #6b7280; font-weight: 600;">Time Gap:</td>
-                <td style="padding: 2px 0; font-weight: 700; color: #d97706; font-family: monospace; font-size: 11px;">${timeGapInfo.text}</td>
-              </tr>
-              <tr>
-                <td style="padding: 4px 0 0 0;"></td>
-                <td style="padding: 4px 0 0 0;">
-                  <div style="display: flex; align-items: center; gap: 6px;">
+                  <div style="margin-top: 4px; display: flex; align-items: center; gap: 6px;">
                     <button id="copy-btn-${waypointNumber}" style="padding: 2px 6px; background: #f3f4f6; border: 1px solid #d1d5db; border-radius: 4px; cursor: pointer; font-size: 10px; font-family: inherit; color: #000000;">
                       ${isCopied ? 'Copied' : 'Copy'}
                     </button>
@@ -1300,6 +1324,7 @@ export default function AssetMap({
     currentPlaybackIndex,
     terminalLogs,
     distanceMetrics,
+    payloadTimeGaps,
     outsideFlags,
     activePolygon,
     activePolygonRing.length,
@@ -1437,6 +1462,10 @@ export default function AssetMap({
     distanceMetrics.length > 0
       ? distanceMetrics[distanceMetrics.length - 1]
       : { legKm: 0, cumulativeKm: 0 };
+  const latestTimeGapInfo =
+    payloadTimeGaps.length > 0
+      ? payloadTimeGaps[payloadTimeGaps.length - 1]
+      : { text: 'Start (N/A)', minutes: null, daysDecimal: null };
   const latestBattery = getBatteryStats(latestLog?.battery_voltage);
   const activeDeviceName = targetTerminal ? getDeviceName(targetTerminal) : 'N/A';
   const expectedDeletePhrase = `DELETE DEVICE ${activeDeviceName}`;
@@ -1691,8 +1720,8 @@ export default function AssetMap({
         'Reason Description',
         'GPS Time (Transmit)',
         'Received Time (Server)',
-        'Gap Received Time (mins)',
-        'Time Gap (Received vs GPS)',
+        'Payload Gap (mins)',
+        'Time Gap (vs Prev Payload)',
         'Address',
       ];
 
@@ -1705,7 +1734,7 @@ export default function AssetMap({
       };
 
       const wpLabels: string[] = [];
-      const receiveGapVals: number[] = [];
+      const payloadGapVals: number[] = [];
       const gpsGapVals: number[] = [];
 
       terminalLogs.forEach((log: any, idx: number) => {
@@ -1737,11 +1766,15 @@ export default function AssetMap({
 
         const gpsTime = formatGpsTimeToMalaysia12Hour(log);
         const receivedTime = formatServerTimeToMalaysia12Hour(log);
-        const timeGapInfo = getReceivedVsGpsGap(log);
+        const timeGapInfo = payloadTimeGaps[idx] || {
+          text: 'Start (N/A)',
+          minutes: null,
+          daysDecimal: null,
+        };
 
         const wpLabel = `#${idx + 1}`;
         wpLabels.push(wpLabel);
-        receiveGapVals.push(timeGapInfo.minutes ?? 0);
+        payloadGapVals.push(timeGapInfo.minutes ?? 0);
         gpsGapVals.push(Number(dist.legKm.toFixed(2)));
 
         sheet.addRow([
@@ -1768,16 +1801,16 @@ export default function AssetMap({
 
       const chartStartRow = terminalLogs.length + 3;
 
-      const receiveChartBase64 = renderChartToPngBase64(
-        'Received Time vs GPS Time Gap (mins)',
+      const payloadGapChartBase64 = renderChartToPngBase64(
+        'Time Gap vs Previous Payload (mins)',
         'Minutes',
         wpLabels,
-        receiveGapVals,
+        payloadGapVals,
         '#2563eb'
       );
-      if (receiveChartBase64) {
+      if (payloadGapChartBase64) {
         const imgId1 = workbook.addImage({
-          base64: receiveChartBase64,
+          base64: payloadGapChartBase64,
           extension: 'png',
         });
         sheet.addImage(imgId1, {
@@ -1986,16 +2019,25 @@ export default function AssetMap({
             const waypointNum = idx + 1;
             const isHighlighted = currentPlaybackIndex === idx;
             const legKm = distanceMetrics[idx]?.legKm ?? 0;
+            const timeGapInfo = payloadTimeGaps[idx] || {
+              text: 'Start (N/A)',
+              minutes: null,
+              daysDecimal: null,
+            };
 
             const transmitTimeAgo = getServerTimeAgo(log.timestamp_my);
             const fullTransmitMyt = formatServerTimeToMalaysia12Hour(log);
             const gpsTimeMyt = formatGpsTimeToMalaysia12Hour(log);
-            const timeGapInfo = getReceivedVsGpsGap(log);
 
             const distanceTitle =
               idx === 0
                 ? 'Start point'
                 : `Point #${waypointNum - 1} to #${waypointNum}: ${formatKm(legKm)}`;
+
+            const gapTitle =
+              idx === 0
+                ? 'Start point (no previous payload)'
+                : `Time Gap since #${waypointNum - 1}: ${timeGapInfo.text}`;
 
             return (
               <React.Fragment key={idx}>
@@ -2028,7 +2070,7 @@ export default function AssetMap({
                   }`}
                   title={`Focus on Waypoint #${waypointNum}${
                     isOutside ? ' (Outside Active Zone)' : ''
-                  }\n${distanceTitle}\nReceived: ${fullTransmitMyt}\nGPS Time: ${gpsTimeMyt}\nTime Gap: ${timeGapInfo.text}`}
+                  }\n${distanceTitle}\n${gapTitle}\nGPS Time: ${gpsTimeMyt}\nReceived: ${fullTransmitMyt}`}
                 >
                   <span className="relative h-6 w-6 flex items-center justify-center shrink-0">
                     {isOutside && (
@@ -2054,7 +2096,7 @@ export default function AssetMap({
                       <span>{transmitTimeAgo}</span>
                       {idx > 0 && (
                         <span className="text-amber-400 font-semibold">
-                          +{formatKm(legKm)}
+                          +{formatKm(legKm)} · Δ{timeGapInfo.text}
                         </span>
                       )}
                     </div>
@@ -2272,6 +2314,11 @@ export default function AssetMap({
                 <FontAwesomeIcon icon={faRoute} className="h-3 w-3" />
                 <span>Total Distance: {formatKm(latestDistanceInfo.cumulativeKm)}</span>
               </div>
+              {terminalLogs.length > 1 && (
+                <div className="text-[11px] text-amber-400 font-semibold">
+                  Latest Time Gap: {latestTimeGapInfo.text} (since #{terminalLogs.length - 1})
+                </div>
+              )}
             </div>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 font-mono">
