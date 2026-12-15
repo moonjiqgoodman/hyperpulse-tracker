@@ -73,6 +73,8 @@ const OTHER_DEVICE_COLORS = [
   '#84cc16',
 ];
 
+const REASON_NUMBERS = [1, 2, 3, 4, 5, 6, 7] as const;
+
 const MESSAGE_REASONS: Record<number, string> = {
   0: 'The first message sent after boot. Triggered ~60 seconds after startup.',
   1: 'Stationary interval elapsed: the device has been stationary for the configured stationary interval.',
@@ -386,6 +388,9 @@ export default function AssetMap({
   // Gap point chart metric mode ('TIME' or 'KM')
   const [gapMode, setGapMode] = useState<GapMetricMode>('TIME');
 
+  // Reason filter state (null = All, or 1..7)
+  const [selectedReason, setSelectedReason] = useState<number | null>(null);
+
   // Other device selector state ('ALL' or a specific terminal_id)
   const [showOtherDevices, setShowOtherDevices] = useState(false);
   const [selectedOtherTerminal, setSelectedOtherTerminal] = useState<string>('ALL');
@@ -487,6 +492,7 @@ export default function AssetMap({
     hasFittedBoundsRef.current = false;
     userInteractedRef.current = false;
     setSelectedOtherTerminal('ALL');
+    setSelectedReason(null);
     setIsPlaying(false);
     setCurrentPlaybackIndex(null);
     setHoveredWaypointNum(null);
@@ -954,6 +960,11 @@ export default function AssetMap({
       if (startMs && !isNaN(startMs) && logMs < startMs) return;
       if (endMs && !isNaN(endMs) && logMs > endMs) return;
 
+      if (selectedReason !== null) {
+        const hasR = item.reason !== undefined && item.reason !== null && item.reason !== '';
+        if (!hasR || Number(item.reason) !== selectedReason) return;
+      }
+
       if (!grouped.has(tid)) grouped.set(tid, []);
       grouped.get(tid)!.push(item);
     });
@@ -964,7 +975,7 @@ export default function AssetMap({
       color: OTHER_DEVICE_COLORS[idx % OTHER_DEVICE_COLORS.length],
       logs: logs.sort((a: any, b: any) => getGpsSortTime(a) - getGpsSortTime(b)),
     }));
-  }, [devices, targetTerminal, startDateTime, endDateTime, registeredDevices]);
+  }, [devices, targetTerminal, startDateTime, endDateTime, selectedReason, registeredDevices]);
 
   const otherDevicesCount = otherDeviceGroups.length;
 
@@ -1144,8 +1155,8 @@ export default function AssetMap({
       .sort((a: any, b: any) => getGpsSortTime(a) - getGpsSortTime(b));
   }, [devices, targetTerminal]);
 
-  // Filtered waypoints based on the map's Date & Time Filter
-  const terminalLogs = useMemo(() => {
+  // Date-range filtered logs (used for Reason 1-7 counts and base list)
+  const dateFilteredLogs = useMemo(() => {
     const startMs = startDateTime ? getNormalizedDate(startDateTime).getTime() : null;
     const endMs = endDateTime ? getNormalizedDate(endDateTime).getTime() + 59999 : null;
 
@@ -1156,6 +1167,29 @@ export default function AssetMap({
       return true;
     });
   }, [allTerminalLogs, startDateTime, endDateTime]);
+
+  // Count of waypoints per Reason 1-7 within current date range
+  const reasonCounts = useMemo(() => {
+    const counts: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0 };
+    dateFilteredLogs.forEach((log: any) => {
+      if (log.reason !== undefined && log.reason !== null && log.reason !== '') {
+        const r = Number(log.reason);
+        if (r >= 1 && r <= 7) {
+          counts[r] = (counts[r] || 0) + 1;
+        }
+      }
+    });
+    return counts;
+  }, [dateFilteredLogs]);
+
+  // Filtered waypoints based on Date & Time Filter + Selected Reason (1-7)
+  const terminalLogs = useMemo(() => {
+    if (selectedReason === null) return dateFilteredLogs;
+    return dateFilteredLogs.filter((log: any) => {
+      const hasReason = log.reason !== undefined && log.reason !== null && log.reason !== '';
+      return hasReason && Number(log.reason) === selectedReason;
+    });
+  }, [dateFilteredLogs, selectedReason]);
 
   const outsideFlags = useMemo(() => {
     if (activePolygonRing.length < 3) {
@@ -1297,7 +1331,7 @@ export default function AssetMap({
     setIsPlaying(false);
     setCurrentPlaybackIndex(null);
     setHoveredWaypointNum(null);
-  }, [startDateTime, endDateTime]);
+  }, [startDateTime, endDateTime, selectedReason]);
 
   useEffect(() => {
     if (!isClient) return;
@@ -1543,7 +1577,11 @@ export default function AssetMap({
       });
 
       if (latLngs.length > 0 && !hasFittedBoundsRef.current && !userInteractedRef.current) {
-        map.fitBounds(dashedPolyline.getBounds(), { padding: [50, 50] });
+        if (latLngs.length === 1) {
+          map.setView(latLngs[0], 17, { animate: true });
+        } else {
+          map.fitBounds(dashedPolyline.getBounds(), { padding: [50, 50] });
+        }
         hasFittedBoundsRef.current = true;
       }
     });
@@ -1634,6 +1672,10 @@ export default function AssetMap({
     }
   };
 
+  const handleToggleReason = (reasonNum: number) => {
+    setSelectedReason((prev) => (prev === reasonNum ? null : reasonNum));
+  };
+
   const togglePlayAnimation = () => {
     if (isPlaying) {
       setIsPlaying(false);
@@ -1715,8 +1757,9 @@ export default function AssetMap({
 
     const startCode = formatDdMmyyyyHh(startDateObj);
     const endCode = formatDdMmyyyyHh(endDateObj);
+    const reasonSuffix = selectedReason !== null ? `_R${selectedReason}` : '';
 
-    return `${safeDeviceName}_${wpCount}WP_AS_${startCode}_to_${endCode}`;
+    return `${safeDeviceName}_${wpCount}WP${reasonSuffix}_AS_${startCode}_to_${endCode}`;
   };
 
   const handleExportMapImage = async () => {
@@ -1923,7 +1966,15 @@ export default function AssetMap({
     if (map && polyline) {
       userInteractedRef.current = false;
       hasFittedBoundsRef.current = true;
-      map.fitBounds(polyline.getBounds(), { padding: [50, 50], animate: true });
+      if (terminalLogs.length === 1) {
+        map.setView(
+          [parseFloat(terminalLogs[0].latitude), parseFloat(terminalLogs[0].longitude)],
+          17,
+          { animate: true }
+        );
+      } else {
+        map.fitBounds(polyline.getBounds(), { padding: [50, 50], animate: true });
+      }
     }
   };
 
@@ -2119,7 +2170,7 @@ export default function AssetMap({
     }
   };
 
-  const isFiltered = Boolean(startDateTime || endDateTime);
+  const isFiltered = Boolean(startDateTime || endDateTime || selectedReason !== null);
 
   return (
     <div className="space-y-4">
@@ -2166,6 +2217,11 @@ export default function AssetMap({
             {activePolygon && (
               <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
                 Zone: {activePolygon.name}
+              </span>
+            )}
+            {selectedReason !== null && (
+              <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/40">
+                Reason {selectedReason}
               </span>
             )}
             {outsideCount > 0 && (
@@ -2311,7 +2367,9 @@ export default function AssetMap({
                   }`}
                   title={`Focus on Waypoint #${waypointNum}${
                     isOutside ? ' (Outside Active Zone)' : ''
-                  }\n${distanceTitle}\n${gapTitle}\nGPS Time: ${gpsTimeMyt}\nReceived: ${fullTransmitMyt}`}
+                  }\n${distanceTitle}\n${gapTitle}\nReason: ${
+                    log.reason ?? 'N/A'
+                  }\nGPS Time: ${gpsTimeMyt}\nReceived: ${fullTransmitMyt}`}
                 >
                   <span className="relative h-6 w-6 flex items-center justify-center shrink-0">
                     {isOutside && (
@@ -2327,6 +2385,11 @@ export default function AssetMap({
                   <div className="text-left font-mono">
                     <div className="text-xs font-bold text-foreground group-hover:text-primary transition-colors flex items-center gap-1.5">
                       <span>{isLast ? 'Latest' : `Step ${waypointNum}`}</span>
+                      {log.reason !== undefined && log.reason !== null && log.reason !== '' && (
+                        <span className="text-[9px] px-1.5 py-0.2 rounded bg-muted text-muted-foreground border border-border font-semibold">
+                          R{log.reason}
+                        </span>
+                      )}
                       {isOutside && (
                         <span className="text-[9px] px-1.5 py-0.2 rounded-full bg-red-500 text-white font-semibold">
                           OUT
@@ -2522,73 +2585,131 @@ export default function AssetMap({
         />
 
         {allTerminalLogs.length > 0 && (
-          <div className="absolute top-3 left-3 z-[20] max-w-[calc(100%-240px)] flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-950/60 hover:bg-slate-950/75 text-white border border-white/15 backdrop-blur-md shadow-lg text-xs transition-colors">
-            <span className="font-mono text-[11px] font-semibold text-white">Filter:</span>
+          <div className="absolute top-3 left-3 z-[20] max-w-[calc(100%-240px)] flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-950/60 hover:bg-slate-950/75 text-white border border-white/15 backdrop-blur-md shadow-lg text-xs transition-colors">
+              <span className="font-mono text-[11px] font-semibold text-white">Filter:</span>
 
-            <select
-              value={rangePreset}
-              onChange={(e) => handlePresetChange(e.target.value)}
-              className="bg-slate-900/70 text-white border border-white/15 rounded-md px-2 py-1 text-[11px] font-mono focus:outline-none focus:ring-1 focus:ring-amber-400/60 cursor-pointer"
-            >
-              <option value="ALL" className="bg-slate-900 text-white">
-                All Time
-              </option>
-              <option value="1" className="bg-slate-900 text-white">
-                Last 1 Hour
-              </option>
-              <option value="3" className="bg-slate-900 text-white">
-                Last 3 Hours
-              </option>
-              <option value="6" className="bg-slate-900 text-white">
-                Last 6 Hours
-              </option>
-              <option value="12" className="bg-slate-900 text-white">
-                Last 12 Hours
-              </option>
-              <option value="24" className="bg-slate-900 text-white">
-                Last 24 Hours
-              </option>
-              <option value="CUSTOM" className="bg-slate-900 text-white">
-                Custom Range
-              </option>
-            </select>
+              <select
+                value={rangePreset}
+                onChange={(e) => handlePresetChange(e.target.value)}
+                className="bg-slate-900/70 text-white border border-white/15 rounded-md px-2 py-1 text-[11px] font-mono focus:outline-none focus:ring-1 focus:ring-amber-400/60 cursor-pointer"
+              >
+                <option value="ALL" className="bg-slate-900 text-white">
+                  All Time
+                </option>
+                <option value="1" className="bg-slate-900 text-white">
+                  Last 1 Hour
+                </option>
+                <option value="3" className="bg-slate-900 text-white">
+                  Last 3 Hours
+                </option>
+                <option value="6" className="bg-slate-900 text-white">
+                  Last 6 Hours
+                </option>
+                <option value="12" className="bg-slate-900 text-white">
+                  Last 12 Hours
+                </option>
+                <option value="24" className="bg-slate-900 text-white">
+                  Last 24 Hours
+                </option>
+                <option value="CUSTOM" className="bg-slate-900 text-white">
+                  Custom Range
+                </option>
+              </select>
 
-            <label className="flex items-center gap-1 text-[11px] font-mono text-white/80">
-              <span>From</span>
-              <input
-                type="datetime-local"
-                value={startDateTime}
-                onChange={(e) => {
-                  setStartDateTime(e.target.value);
-                  setRangePreset('CUSTOM');
-                }}
-                className="bg-slate-900/70 text-white border border-white/15 rounded-md px-2 py-0.5 text-[11px] font-mono focus:outline-none focus:ring-1 focus:ring-amber-400/60"
-              />
-            </label>
+              <label className="flex items-center gap-1 text-[11px] font-mono text-white/80">
+                <span>From</span>
+                <input
+                  type="datetime-local"
+                  value={startDateTime}
+                  onChange={(e) => {
+                    setStartDateTime(e.target.value);
+                    setRangePreset('CUSTOM');
+                  }}
+                  className="bg-slate-900/70 text-white border border-white/15 rounded-md px-2 py-0.5 text-[11px] font-mono focus:outline-none focus:ring-1 focus:ring-amber-400/60"
+                />
+              </label>
 
-            <label className="flex items-center gap-1 text-[11px] font-mono text-white/80">
-              <span>To</span>
-              <input
-                type="datetime-local"
-                value={endDateTime}
-                onChange={(e) => {
-                  setEndDateTime(e.target.value);
-                  setRangePreset('CUSTOM');
-                }}
-                className="bg-slate-900/70 text-white border border-white/15 rounded-md px-2 py-0.5 text-[11px] font-mono focus:outline-none focus:ring-1 focus:ring-amber-400/60"
-              />
-            </label>
+              <label className="flex items-center gap-1 text-[11px] font-mono text-white/80">
+                <span>To</span>
+                <input
+                  type="datetime-local"
+                  value={endDateTime}
+                  onChange={(e) => {
+                    setEndDateTime(e.target.value);
+                    setRangePreset('CUSTOM');
+                  }}
+                  className="bg-slate-900/70 text-white border border-white/15 rounded-md px-2 py-0.5 text-[11px] font-mono focus:outline-none focus:ring-1 focus:ring-amber-400/60"
+                />
+              </label>
 
-            {isFiltered && (
+              {isFiltered && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handlePresetChange('ALL');
+                    setSelectedReason(null);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-400/30 cursor-pointer transition-colors font-mono text-[10px] font-semibold"
+                >
+                  <FontAwesomeIcon icon={faRotateLeft} className="h-2.5 w-2.5" />
+                  <span>Clear</span>
+                </button>
+              )}
+            </div>
+
+            {/* Reason 1–7 Selector Bar on Map */}
+            <div className="flex flex-wrap items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-950/60 hover:bg-slate-950/75 text-white border border-white/15 backdrop-blur-md shadow-lg text-xs transition-colors w-fit">
+              <span className="font-mono text-[11px] font-semibold text-white mr-0.5">
+                Reason:
+              </span>
               <button
                 type="button"
-                onClick={() => handlePresetChange('ALL')}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-400/30 cursor-pointer transition-colors font-mono text-[10px] font-semibold"
+                onClick={() => setSelectedReason(null)}
+                title="Show all reasons"
+                className={`px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold border transition-colors cursor-pointer ${
+                  selectedReason === null
+                    ? 'bg-amber-500 text-slate-950 border-amber-400 font-bold'
+                    : 'bg-slate-900/70 text-white/80 hover:text-white border-white/15 hover:bg-slate-800/80'
+                }`}
               >
-                <FontAwesomeIcon icon={faRotateLeft} className="h-2.5 w-2.5" />
-                <span>Clear</span>
+                All
               </button>
-            )}
+              {REASON_NUMBERS.map((num) => {
+                const count = reasonCounts[num] || 0;
+                const isActive = selectedReason === num;
+                return (
+                  <button
+                    key={num}
+                    type="button"
+                    onClick={() => handleToggleReason(num)}
+                    title={`Reason ${num}: ${MESSAGE_REASONS[num]} (${count} waypoint${
+                      count === 1 ? '' : 's'
+                    })`}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold border transition-colors cursor-pointer ${
+                      isActive
+                        ? 'bg-amber-500 text-slate-950 border-amber-300 font-bold shadow-xs'
+                        : count > 0
+                        ? 'bg-slate-900/80 text-white hover:bg-slate-800 border-white/20'
+                        : 'bg-slate-900/40 text-white/45 hover:text-white/75 border-white/10'
+                    }`}
+                  >
+                    <span>{num}</span>
+                    <span
+                      className={`text-[9px] px-1 rounded ${
+                        isActive
+                          ? 'bg-slate-950/20 text-slate-950'
+                          : count > 0
+                          ? 'bg-white/10 text-amber-300'
+                          : 'text-white/40'
+                      }`}
+                    >
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 
@@ -2677,14 +2798,19 @@ export default function AssetMap({
       {!latestLog ? (
         <div className="text-xs bg-destructive/10 text-destructive p-3 rounded-lg border border-destructive/20 flex items-center justify-between gap-2">
           <span>
-            {isFiltered
+            {selectedReason !== null
+              ? `No waypoints found for Reason ${selectedReason} (${MESSAGE_REASONS[selectedReason]}).`
+              : isFiltered
               ? 'No waypoints match the selected filter range.'
               : 'No waypoints found. Select a device from the sidebar or wait for incoming packets.'}
           </span>
           {isFiltered && (
             <button
               type="button"
-              onClick={() => handlePresetChange('ALL')}
+              onClick={() => {
+                handlePresetChange('ALL');
+                setSelectedReason(null);
+              }}
               className="px-2.5 py-1 rounded bg-background text-foreground border border-border text-[11px] font-mono cursor-pointer shrink-0"
             >
               Clear Filter
