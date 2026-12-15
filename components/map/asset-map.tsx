@@ -536,33 +536,46 @@ export default function AssetMap({
     return getNormalizedDate(log?.timestamp_my).getTime();
   };
 
-  const getTimeGapText = (log: any): string => {
-    const rawTransmit =
-      log?.recorded_at !== undefined && log?.recorded_at !== null ? log.recorded_at : log?.time;
+  /**
+   * Exact Time Gap between Received Time (timestamp_my) and GPS Time (recorded_at / time)
+   */
+  const getReceivedVsGpsGap = (log: any): { text: string; minutes: number | null } => {
+    const rawGps =
+      log?.recorded_at !== undefined && log?.recorded_at !== null && log?.recorded_at !== ''
+        ? log.recorded_at
+        : log?.time;
     const rawReceive = log?.timestamp_my;
-    if (!rawTransmit || !rawReceive) return 'N/A';
+    if (!rawGps || !rawReceive) return { text: 'N/A', minutes: null };
 
-    const transmitMs = getNormalizedDate(rawTransmit).getTime();
+    const gpsMs = getNormalizedDate(rawGps).getTime();
     const receiveMs = getNormalizedDate(rawReceive).getTime();
-    if (isNaN(transmitMs) || isNaN(receiveMs) || transmitMs <= 0 || receiveMs <= 0) return 'N/A';
-
-    const diffMs = Math.abs(receiveMs - transmitMs);
-    const totalMinutes = Math.floor(diffMs / (1000 * 60));
-
-    if (totalMinutes < 1) return '< 1 min';
-
-    const hours = Math.floor(totalMinutes / 60);
-    const minutes = totalMinutes % 60;
-
-    if (hours === 0) {
-      return `${minutes} ${minutes === 1 ? 'min' : 'mins'}`;
+    if (isNaN(gpsMs) || isNaN(receiveMs) || gpsMs <= 0 || receiveMs <= 0) {
+      return { text: 'N/A', minutes: null };
     }
 
-    if (minutes === 0) {
-      return `${hours} ${hours === 1 ? 'hr' : 'hrs'}`;
+    const diffMs = receiveMs - gpsMs;
+    const absMs = Math.abs(diffMs);
+    const totalSeconds = Math.round(absMs / 1000);
+    const minutesDecimal = Number((absMs / (1000 * 60)).toFixed(2));
+
+    if (totalSeconds === 0) {
+      return { text: '0 secs', minutes: 0 };
     }
 
-    return `${hours} ${hours === 1 ? 'hr' : 'hrs'} ${minutes} ${minutes === 1 ? 'min' : 'mins'}`;
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+
+    const parts: string[] = [];
+    if (hours > 0) parts.push(`${hours} ${hours === 1 ? 'hr' : 'hrs'}`);
+    if (minutes > 0) parts.push(`${minutes} ${minutes === 1 ? 'min' : 'mins'}`);
+    if (seconds > 0) parts.push(`${seconds} ${seconds === 1 ? 'sec' : 'secs'}`);
+
+    const signPrefix = diffMs < 0 ? '-' : '';
+    return {
+      text: `${signPrefix}${parts.join(' ')}`,
+      minutes: diffMs < 0 ? -minutesDecimal : minutesDecimal,
+    };
   };
 
   const getServerTimeAgo = (timestampMy: string) => {
@@ -846,6 +859,7 @@ export default function AssetMap({
           const isLatest = index === group.logs.length - 1;
           const gpsTime = formatGpsTimeToMalaysia12Hour(log);
           const receivedTime = formatServerTimeToMalaysia12Hour(log);
+          const timeGapInfo = getReceivedVsGpsGap(log);
           const batteryInfo = getBatteryStats(log.battery_voltage);
           const latLngStr = `${lat.toFixed(6)}, ${lng.toFixed(6)}`;
           const googleMapsUrl = `https://www.google.com/maps?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
@@ -885,6 +899,7 @@ export default function AssetMap({
               <div style="font-family: monospace;">${latLngStr}</div>
               <div>Battery: ${batteryInfo.text}</div>
               <div style="color: #16a34a; font-weight: 600;">GPS: ${gpsTime}</div>
+              <div style="color: #d97706; font-weight: 600;">Gap: ${timeGapInfo.text}</div>
             </div>
           `;
 
@@ -908,16 +923,20 @@ export default function AssetMap({
                     <td style="padding: 2px 0; font-family: monospace; font-weight: 600;">${latLngStr}</td>
                   </tr>
                   <tr>
-                    <td style="padding: 2px 0; color: #6b7280;">Received Time:</td>
-                    <td style="padding: 2px 0; font-family: monospace; font-size: 11px;">${receivedTime}</td>
+                    <td style="padding: 2px 0; color: #6b7280; vertical-align: top;">Address:</td>
+                    <td style="padding: 2px 0; font-weight: 600;">${log.address || 'N/A'}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding: 4px 0 2px 0; color: #6b7280; border-top: 1px solid #e5e7eb;">Received Time:</td>
+                    <td style="padding: 4px 0 2px 0; border-top: 1px solid #e5e7eb; font-family: monospace; font-size: 11px;">${receivedTime}</td>
                   </tr>
                   <tr>
                     <td style="padding: 2px 0; color: #6b7280;">GPS Time:</td>
                     <td style="padding: 2px 0; font-family: monospace; font-size: 11px; color: #16a34a; font-weight: 700;">${gpsTime}</td>
                   </tr>
                   <tr>
-                    <td style="padding: 2px 0; color: #6b7280; vertical-align: top;">Address:</td>
-                    <td style="padding: 2px 0; font-weight: 600;">${log.address || 'N/A'}</td>
+                    <td style="padding: 2px 0; color: #6b7280;">Time Gap:</td>
+                    <td style="padding: 2px 0; font-family: monospace; font-size: 11px; color: #d97706; font-weight: 700;">${timeGapInfo.text}</td>
                   </tr>
                 </tbody>
               </table>
@@ -1087,7 +1106,7 @@ export default function AssetMap({
 
         const gpsTime = formatGpsTimeToMalaysia12Hour(log);
         const receivedTime = formatServerTimeToMalaysia12Hour(log);
-        const timeGapText = getTimeGapText(log);
+        const timeGapInfo = getReceivedVsGpsGap(log);
         const batteryInfo = getBatteryStats(log.battery_voltage);
         const elevationStr =
           log.elevation !== null && log.elevation !== undefined ? `${log.elevation} m` : 'N/A';
@@ -1165,22 +1184,27 @@ export default function AssetMap({
                 <td style="padding: 2px 0; font-weight: 600;">${hasReason ? `${log.reason} ${reasonDesc}` : 'N/A'}</td>
               </tr>
               <tr>
-                <td style="padding: 2px 0; color: #6b7280; font-weight: 600;">Received Time:</td>
-                <td style="padding: 2px 0; font-weight: 600; font-family: monospace; font-size: 11px;">${receivedTime}</td>
-              </tr>
-              <tr>
-                <td style="padding: 2px 0; color: #6b7280; font-weight: 600;">Time Gap:</td>
-                <td style="padding: 2px 0; font-weight: 700; color: #d97706; font-family: monospace; font-size: 11px;">${timeGapText}</td>
-              </tr>
-              <tr>
                 <td style="padding: 2px 0; color: #6b7280; vertical-align: top; font-weight: bold;">Address:</td>
                 <td style="padding: 2px 0; font-weight: bold; line-height: 1.3;">${log.address || 'N/A'}</td>
               </tr>
               <tr>
-                <td style="padding: 6px 0 2px 0; color: #6b7280; border-top: 1px solid #e5e7eb; font-weight: bold; vertical-align: middle;">GPS Time:</td>
-                <td style="padding: 6px 0 2px 0; border-top: 1px solid #e5e7eb; font-weight: bold; color: #16a34a; font-family: monospace; font-size: 11px; vertical-align: middle;">
+                <td style="padding: 6px 0 2px 0; color: #6b7280; border-top: 1px solid #e5e7eb; font-weight: 600;">Received Time:</td>
+                <td style="padding: 6px 0 2px 0; border-top: 1px solid #e5e7eb; font-weight: 600; font-family: monospace; font-size: 11px;">${receivedTime}</td>
+              </tr>
+              <tr>
+                <td style="padding: 2px 0; color: #6b7280; font-weight: bold; vertical-align: top;">GPS Time:</td>
+                <td style="padding: 2px 0; font-weight: bold; color: #16a34a; font-family: monospace; font-size: 11px; vertical-align: middle;">
                   <div id="seen-text-${waypointNumber}">${copyTextVal}</div>
-                  <div style="margin-top: 4px; display: flex; align-items: center; gap: 6px;">
+                </td>
+              </tr>
+              <tr>
+                <td style="padding: 2px 0; color: #6b7280; font-weight: 600;">Time Gap:</td>
+                <td style="padding: 2px 0; font-weight: 700; color: #d97706; font-family: monospace; font-size: 11px;">${timeGapInfo.text}</td>
+              </tr>
+              <tr>
+                <td style="padding: 4px 0 0 0;"></td>
+                <td style="padding: 4px 0 0 0;">
+                  <div style="display: flex; align-items: center; gap: 6px;">
                     <button id="copy-btn-${waypointNumber}" style="padding: 2px 6px; background: #f3f4f6; border: 1px solid #d1d5db; border-radius: 4px; cursor: pointer; font-size: 10px; font-family: inherit; color: #000000;">
                       ${isCopied ? 'Copied' : 'Copy'}
                     </button>
@@ -1668,7 +1692,7 @@ export default function AssetMap({
         'GPS Time (Transmit)',
         'Received Time (Server)',
         'Gap Received Time (mins)',
-        'Time Gap',
+        'Time Gap (Received vs GPS)',
         'Address',
       ];
 
@@ -1713,27 +1737,11 @@ export default function AssetMap({
 
         const gpsTime = formatGpsTimeToMalaysia12Hour(log);
         const receivedTime = formatServerTimeToMalaysia12Hour(log);
-        const timeGapLabel = getTimeGapText(log);
-
-        let gapMinutes: number | null = null;
-        try {
-          const rawTransmit =
-            log.recorded_at !== undefined && log.recorded_at !== null ? log.recorded_at : log.time;
-          const rawReceive = log.timestamp_my;
-          if (rawTransmit && rawReceive) {
-            const transmitMs = getNormalizedDate(rawTransmit).getTime();
-            const receiveMs = getNormalizedDate(rawReceive).getTime();
-            if (!isNaN(transmitMs) && !isNaN(receiveMs) && transmitMs > 0 && receiveMs > 0) {
-              gapMinutes = Number((Math.abs(receiveMs - transmitMs) / (1000 * 60)).toFixed(2));
-            }
-          }
-        } catch {
-          gapMinutes = null;
-        }
+        const timeGapInfo = getReceivedVsGpsGap(log);
 
         const wpLabel = `#${idx + 1}`;
         wpLabels.push(wpLabel);
-        receiveGapVals.push(gapMinutes ?? 0);
+        receiveGapVals.push(timeGapInfo.minutes ?? 0);
         gpsGapVals.push(Number(dist.legKm.toFixed(2)));
 
         sheet.addRow([
@@ -1752,8 +1760,8 @@ export default function AssetMap({
           reasonDesc,
           gpsTime,
           receivedTime,
-          gapMinutes,
-          timeGapLabel,
+          timeGapInfo.minutes,
+          timeGapInfo.text,
           log.address || 'N/A',
         ]);
       });
@@ -1761,7 +1769,7 @@ export default function AssetMap({
       const chartStartRow = terminalLogs.length + 3;
 
       const receiveChartBase64 = renderChartToPngBase64(
-        'Gap Received Time Payload (mins)',
+        'Received Time vs GPS Time Gap (mins)',
         'Minutes',
         wpLabels,
         receiveGapVals,
@@ -1982,6 +1990,7 @@ export default function AssetMap({
             const transmitTimeAgo = getServerTimeAgo(log.timestamp_my);
             const fullTransmitMyt = formatServerTimeToMalaysia12Hour(log);
             const gpsTimeMyt = formatGpsTimeToMalaysia12Hour(log);
+            const timeGapInfo = getReceivedVsGpsGap(log);
 
             const distanceTitle =
               idx === 0
@@ -2019,7 +2028,7 @@ export default function AssetMap({
                   }`}
                   title={`Focus on Waypoint #${waypointNum}${
                     isOutside ? ' (Outside Active Zone)' : ''
-                  }\n${distanceTitle}\nGPS Time: ${gpsTimeMyt}\nReceived: ${fullTransmitMyt}`}
+                  }\n${distanceTitle}\nReceived: ${fullTransmitMyt}\nGPS Time: ${gpsTimeMyt}\nTime Gap: ${timeGapInfo.text}`}
                 >
                   <span className="relative h-6 w-6 flex items-center justify-center shrink-0">
                     {isOutside && (
