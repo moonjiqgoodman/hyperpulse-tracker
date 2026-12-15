@@ -37,6 +37,53 @@ interface SidebarProps {
   onCloseMobile: () => void;
 }
 
+interface GapPoint {
+  label: string;
+  numericVal: number;
+  fullLabel: string;
+  shortLabel: string;
+}
+
+type GapMetricMode = 'TIME' | 'KM';
+
+function calculateDistanceKm(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number
+): number {
+  if ([lat1, lon1, lat2, lon2].some((v) => isNaN(v))) return 0;
+  const R = 6371;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) *
+      Math.cos(toRad(lat2)) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+
+function formatShortKm(km: number): string {
+  const safeKm = Math.max(0, km);
+  if (safeKm < 1) {
+    const meters = Math.round(safeKm * 1000);
+    return `${meters}m`;
+  }
+  return `${safeKm % 1 === 0 ? safeKm.toFixed(0) : safeKm.toFixed(1)}km`;
+}
+
+function formatFullKm(km: number): string {
+  const safeKm = Math.max(0, km);
+  if (safeKm < 1) {
+    return `${Math.round(safeKm * 1000)}m (${safeKm.toFixed(2)} km)`;
+  }
+  return `${safeKm.toFixed(2)} km`;
+}
+
 export default function Sidebar({
   devices,
   selectedDevice,
@@ -45,6 +92,7 @@ export default function Sidebar({
   onCloseMobile,
 }: SidebarProps) {
   const [filter, setFilter] = useState<'ALL' | 'ONLINE' | 'OFFLINE'>('ALL');
+  const [gapMode, setGapMode] = useState<GapMetricMode>('TIME');
   const [deviceNames, setDeviceNames] = useState<Record<string, string>>({});
   const [, setTick] = useState(0);
   const pathname = usePathname();
@@ -149,24 +197,125 @@ export default function Sidebar({
     }
   };
 
-  const getAfterPreviousText = (terminalId: string) => {
-    const timestamps = devices
+  const formatDurationUnits = (diffMs: number) => {
+    const safeMs = Math.max(0, diffMs);
+    const totalSecs = Math.round(safeMs / 1000);
+    if (totalSecs < 60) return `${totalSecs}s`;
+
+    const totalMins = Math.floor(totalSecs / 60);
+    const remSecs = totalSecs % 60;
+    if (totalMins < 60) {
+      return remSecs > 0 ? `${totalMins}m ${remSecs}s` : `${totalMins}m`;
+    }
+
+    const totalHours = Math.floor(totalMins / 60);
+    const remMins = totalMins % 60;
+    if (totalHours < 24) {
+      return remMins > 0 ? `${totalHours}h ${remMins}m` : `${totalHours}h`;
+    }
+
+    const days = Math.floor(totalHours / 24);
+    const remHours = totalHours % 24;
+    return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+  };
+
+  const formatShortPointLabel = (diffMs: number) => {
+    const safeMs = Math.max(0, diffMs);
+    const totalSecs = Math.round(safeMs / 1000);
+    if (totalSecs < 60) return `${totalSecs}s`;
+
+    const totalMins = Math.round(safeMs / (1000 * 60));
+    if (totalMins < 60) return `${totalMins}m`;
+
+    const totalHours = safeMs / (1000 * 60 * 60);
+    if (totalHours < 24) {
+      return `${totalHours % 1 === 0 ? totalHours.toFixed(0) : totalHours.toFixed(1)}h`;
+    }
+
+    const days = totalHours / 24;
+    return `${days % 1 === 0 ? days.toFixed(0) : days.toFixed(1)}d`;
+  };
+
+  /**
+   * Builds point chart data for the latest up to 7 logs (up to 6 intervals),
+   * supporting either time gap or distance gap (km) between consecutive logs.
+   */
+  const getRecentGapPoints = (
+    terminalId: string,
+    mode: GapMetricMode
+  ): {
+    points: GapPoint[];
+    unitLabel: string;
+    latestLabel: string;
+  } | null => {
+    const sortedLogs = devices
       .filter((d) => String(d.terminal_id).trim() === String(terminalId).trim())
-      .map((d) => getLatestTimestampMs(d))
-      .filter((t) => t > 0)
-      .sort((a, b) => a - b);
+      .map((d) => ({ log: d, ts: getLatestTimestampMs(d) }))
+      .filter((item) => item.ts > 0)
+      .sort((a, b) => a.ts - b.ts);
 
-    if (timestamps.length < 2) return null;
+    if (sortedLogs.length < 2) return null;
 
-    const diffMs = Math.max(0, timestamps[timestamps.length - 1] - timestamps[timestamps.length - 2]);
-    const diffSecs = Math.round(diffMs / 1000);
-    if (diffSecs < 60) return `after ${diffSecs}s`;
+    // Take latest 7 payloads -> produces up to 6 gap points (latest 6 intervals)
+    const recentSlice = sortedLogs.slice(-7);
+    const points: GapPoint[] = [];
 
-    const diffMins = Math.round(diffMs / (1000 * 60));
-    if (diffMins < 60) return `after ${diffMins}m`;
+    if (mode === 'KM') {
+      for (let i = 1; i < recentSlice.length; i++) {
+        const prevLog = recentSlice[i - 1].log;
+        const currLog = recentSlice[i].log;
+        const distKm = calculateDistanceKm(
+          parseFloat(String(prevLog.latitude)),
+          parseFloat(String(prevLog.longitude)),
+          parseFloat(String(currLog.latitude)),
+          parseFloat(String(currLog.longitude))
+        );
+        const isLatest = i === recentSlice.length - 1;
+        points.push({
+          label: isLatest ? 'Latest' : `P-${recentSlice.length - 1 - i}`,
+          numericVal: distKm,
+          fullLabel: formatFullKm(distKm),
+          shortLabel: formatShortKm(distKm),
+        });
+      }
 
-    const diffHours = diffMs / (1000 * 60 * 60);
-    return `after ${diffHours.toFixed(1)}h`;
+      const latestPoint = points[points.length - 1];
+      return {
+        points,
+        unitLabel: 'km',
+        latestLabel: latestPoint.shortLabel,
+      };
+    }
+
+    for (let i = 1; i < recentSlice.length; i++) {
+      const prevTs = recentSlice[i - 1].ts;
+      const currTs = recentSlice[i].ts;
+      const gapMs = Math.max(0, currTs - prevTs);
+      const isLatest = i === recentSlice.length - 1;
+      points.push({
+        label: isLatest ? 'Latest' : `P-${recentSlice.length - 1 - i}`,
+        numericVal: gapMs,
+        fullLabel: formatDurationUnits(gapMs),
+        shortLabel: formatShortPointLabel(gapMs),
+      });
+    }
+
+    const maxGapMs = Math.max(...points.map((p) => p.numericVal), 0);
+    const maxSecs = maxGapMs / 1000;
+    const maxMins = maxGapMs / (1000 * 60);
+    const maxHours = maxGapMs / (1000 * 60 * 60);
+
+    let unitLabel = 'd';
+    if (maxSecs < 60) unitLabel = 's';
+    else if (maxMins < 60) unitLabel = 'm';
+    else if (maxHours < 24) unitLabel = 'h';
+
+    const latestPoint = points[points.length - 1];
+    return {
+      points,
+      unitLabel,
+      latestLabel: latestPoint.shortLabel,
+    };
   };
 
   const getDeviceFrequencyInfo = (terminalId: string) => {
@@ -197,6 +346,121 @@ export default function Sidebar({
     } else {
       return `~${(avgDiffHours / 24).toFixed(1)}d/msg`;
     }
+  };
+
+  const renderPointChart = (terminalId: string) => {
+    const chartData = getRecentGapPoints(terminalId, gapMode);
+    if (!chartData || chartData.points.length === 0) return null;
+
+    const { points, unitLabel, latestLabel } = chartData;
+    const values = points.map((p) => p.numericVal);
+    const maxVal = Math.max(...values, 0.0001);
+    const minVal = Math.min(...values, 0);
+    const span = Math.max(maxVal - minVal, 0.0001);
+
+    const width = 230;
+    const height = 40;
+    const padX = 16;
+    const padTop = 14;
+    const padBottom = 6;
+    const plotW = width - padX * 2;
+    const plotH = height - padTop - padBottom;
+
+    const coords = points.map((p, idx) => {
+      const x =
+        points.length === 1
+          ? width / 2
+          : padX + (idx / (points.length - 1)) * plotW;
+      const val = values[idx];
+      const norm = (val - minVal) / span;
+      const y = padTop + plotH - norm * plotH;
+      return { x, y, point: p };
+    });
+
+    const linePointsStr = coords
+      .map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`)
+      .join(' ');
+
+    return (
+      <div
+        className="mt-1.5 pt-1 border-t border-border/30"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-1 text-[9px] font-mono text-muted-foreground mb-0.5">
+          <div className="relative inline-flex items-center">
+            <select
+              value={gapMode}
+              onChange={(e) => {
+                e.stopPropagation();
+                setGapMode(e.target.value as GapMetricMode);
+              }}
+              onClick={(e) => e.stopPropagation()}
+              aria-label="Select gap chart metric"
+              className="bg-background/80 hover:bg-background text-foreground border border-border/60 rounded px-1.5 py-0.5 pr-4 text-[9px] font-mono appearance-none cursor-pointer focus:outline-none focus:ring-1 focus:ring-ring"
+            >
+              <option value="TIME" className="bg-card text-foreground">
+                Last {points.length} gaps ({unitLabel})
+              </option>
+              <option value="KM" className="bg-card text-foreground">
+                Last {points.length} gaps (km)
+              </option>
+            </select>
+            <span className="pointer-events-none absolute right-1 text-[7px] text-muted-foreground">
+              ▼
+            </span>
+          </div>
+          <span>{latestLabel}</span>
+        </div>
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="w-full h-10 overflow-visible block"
+          aria-label="Recent payload gap point chart"
+        >
+          {coords.length > 1 && (
+            <polyline
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              className="text-muted-foreground/50"
+              points={linePointsStr}
+            />
+          )}
+          {coords.map((c, idx) => {
+            const isLast = idx === coords.length - 1;
+            const labelY = Math.max(7, c.y - 5.5);
+            return (
+              <g key={idx}>
+                <title>{`${c.point.label}: ${c.point.fullLabel}`}</title>
+                <text
+                  x={c.x}
+                  y={labelY}
+                  textAnchor="middle"
+                  fontSize="7.2"
+                  className={
+                    isLast
+                      ? 'fill-emerald-400 font-mono font-semibold'
+                      : 'fill-muted-foreground font-mono'
+                  }
+                >
+                  {c.point.shortLabel}
+                </text>
+                <circle
+                  cx={c.x}
+                  cy={c.y}
+                  r={isLast ? 3 : 2.1}
+                  className={
+                    isLast
+                      ? 'fill-emerald-500 stroke-background'
+                      : 'fill-muted-foreground stroke-background'
+                  }
+                  strokeWidth="1"
+                />
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+    );
   };
 
   // Pick the latest telemetry entry per terminal_id (not the first row in table order)
@@ -282,7 +546,6 @@ export default function Sidebar({
               const malaysiaTimeText = formatServerTimeToMalaysia(device);
               const friendlyName = deviceNames[device.terminal_id];
               const frequencyText = getDeviceFrequencyInfo(device.terminal_id);
-              const afterPreviousText = getAfterPreviousText(device.terminal_id);
 
               const elevationVal =
                 device.elevation !== null && device.elevation !== undefined
@@ -292,7 +555,8 @@ export default function Sidebar({
                 device.temperature !== null && device.temperature !== undefined
                   ? `${device.temperature}°C`
                   : 'N/A';
-              const tempNum = device.temperature !== undefined ? Number(device.temperature) : 0;
+              const tempNum =
+                device.temperature !== undefined ? Number(device.temperature) : 0;
               const tempColorClass =
                 tempNum > 40
                   ? 'text-destructive font-bold animate-pulse'
@@ -348,10 +612,16 @@ export default function Sidebar({
 
                   <div className="grid grid-cols-3 gap-1 py-1 px-1.5 bg-background/60 rounded border border-border/40 text-[9px] font-mono mb-1.5">
                     <div className="flex items-center gap-1 text-foreground" title="Elevation">
-                      <FontAwesomeIcon icon={faMountain} className="text-amber-600 h-2.5 w-2.5" />
+                      <FontAwesomeIcon
+                        icon={faMountain}
+                        className="text-amber-600 h-2.5 w-2.5"
+                      />
                       <span>{elevationVal}</span>
                     </div>
-                    <div className={`flex items-center gap-1 ${tempColorClass}`} title="Temperature">
+                    <div
+                      className={`flex items-center gap-1 ${tempColorClass}`}
+                      title="Temperature"
+                    >
                       <FontAwesomeIcon
                         icon={tempNum > 35 ? faTemperatureHigh : faTemperatureLow}
                         className="h-2.5 w-2.5"
@@ -371,11 +641,8 @@ export default function Sidebar({
                     <span>{malaysiaTimeText}</span>
                     <span className="uppercase tracking-wider opacity-75">GMT+8</span>
                   </div>
-                  {afterPreviousText && (
-                    <div className="text-[9px] font-mono text-muted-foreground/80 mt-0.5">
-                      {afterPreviousText}
-                    </div>
-                  )}
+
+                  {renderPointChart(device.terminal_id)}
                 </div>
               );
             })

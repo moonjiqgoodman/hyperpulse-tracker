@@ -44,6 +44,18 @@ interface ActivePolygonZone {
   fillOpacity: number;
 }
 
+type GapMetricMode = 'TIME' | 'KM';
+
+interface MapGapPoint {
+  waypointNum: number;
+  lat: number;
+  lng: number;
+  label: string;
+  numericVal: number;
+  fullLabel: string;
+  shortLabel: string;
+}
+
 const WAYPOINT_COLORS = [
   '#3b82f6',
   '#6366f1',
@@ -164,6 +176,62 @@ function formatKm(km: number): string {
   return `${km.toFixed(2)} km`;
 }
 
+function formatShortKm(km: number): string {
+  const safeKm = Math.max(0, km);
+  if (safeKm < 1) {
+    const meters = Math.round(safeKm * 1000);
+    return `${meters}m`;
+  }
+  return `${safeKm % 1 === 0 ? safeKm.toFixed(0) : safeKm.toFixed(1)}km`;
+}
+
+function formatFullKm(km: number): string {
+  const safeKm = Math.max(0, km);
+  if (safeKm < 1) {
+    return `${Math.round(safeKm * 1000)}m (${safeKm.toFixed(2)} km)`;
+  }
+  return `${safeKm.toFixed(2)} km`;
+}
+
+function formatDurationUnits(diffMs: number): string {
+  const safeMs = Math.max(0, diffMs);
+  const totalSecs = Math.round(safeMs / 1000);
+  if (totalSecs < 60) return `${totalSecs}s`;
+
+  const totalMins = Math.floor(totalSecs / 60);
+  const remSecs = totalSecs % 60;
+  if (totalMins < 60) {
+    return remSecs > 0 ? `${totalMins}m ${remSecs}s` : `${totalMins}m`;
+  }
+
+  const totalHours = Math.floor(totalMins / 60);
+  const remMins = totalMins % 60;
+  if (totalHours < 24) {
+    return remMins > 0 ? `${totalHours}h ${remMins}m` : `${totalHours}h`;
+  }
+
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+function formatShortDurationLabel(diffMs: number): string {
+  const safeMs = Math.max(0, diffMs);
+  const totalSecs = Math.round(safeMs / 1000);
+  if (totalSecs < 60) return `${totalSecs}s`;
+
+  const totalMins = Math.round(safeMs / (1000 * 60));
+  if (totalMins < 60) return `${totalMins}m`;
+
+  const totalHours = safeMs / (1000 * 60 * 60);
+  if (totalHours < 24) {
+    return `${totalHours % 1 === 0 ? totalHours.toFixed(0) : totalHours.toFixed(1)}h`;
+  }
+
+  const days = totalHours / 24;
+  return `${days % 1 === 0 ? days.toFixed(0) : days.toFixed(1)}d`;
+}
+
 function renderChartToPngBase64(
   title: string,
   yLabel: string,
@@ -278,9 +346,11 @@ export default function AssetMap({
   const prevSelectedDeviceRef = useRef(selectedDevice);
   const lastAlarmStateRef = useRef<Record<string, boolean>>({});
 
-  // Horizontal waypoint bar drag-to-scroll refs
+  // Horizontal waypoint bar & point chart drag-to-scroll + sync refs
   const waypointBarRef = useRef<HTMLDivElement | null>(null);
-  const dragStateRef = useRef<{
+  const pointChartScrollRef = useRef<HTMLDivElement | null>(null);
+  const syncLockRef = useRef<'waypoint' | 'chart' | null>(null);
+  const waypointDragRef = useRef<{
     isDown: boolean;
     startX: number;
     startScrollLeft: number;
@@ -291,7 +361,20 @@ export default function AssetMap({
     startScrollLeft: 0,
     moved: false,
   });
-  const [isDraggingBar, setIsDraggingBar] = useState(false);
+  const chartDragRef = useRef<{
+    isDown: boolean;
+    startX: number;
+    startScrollLeft: number;
+    moved: boolean;
+  }>({
+    isDown: false,
+    startX: 0,
+    startScrollLeft: 0,
+    moved: false,
+  });
+  const [isDraggingWaypointBar, setIsDraggingWaypointBar] = useState(false);
+  const [isDraggingChartBar, setIsDraggingChartBar] = useState(false);
+  const [hoveredWaypointNum, setHoveredWaypointNum] = useState<number | null>(null);
 
   const [, setTick] = useState(0);
   const [isClient, setIsClient] = useState(false);
@@ -299,6 +382,9 @@ export default function AssetMap({
   const [isExportingImage, setIsExportingImage] = useState(false);
   const [isExportingExcel, setIsExportingExcel] = useState(false);
   const [activePolygon, setActivePolygon] = useState<ActivePolygonZone | null>(null);
+
+  // Gap point chart metric mode ('TIME' or 'KM')
+  const [gapMode, setGapMode] = useState<GapMetricMode>('TIME');
 
   // Other device selector state ('ALL' or a specific terminal_id)
   const [showOtherDevices, setShowOtherDevices] = useState(false);
@@ -403,48 +489,123 @@ export default function AssetMap({
     setSelectedOtherTerminal('ALL');
     setIsPlaying(false);
     setCurrentPlaybackIndex(null);
+    setHoveredWaypointNum(null);
     if (playbackTimerRef.current) clearInterval(playbackTimerRef.current);
     if (popupTimeoutRef.current) clearTimeout(popupTimeoutRef.current);
   }
 
+  // Synchronize horizontal scroll positions between Waypoint Bar and Point Chart
+  const syncHorizontalScroll = (source: 'waypoint' | 'chart', scrollLeftVal: number) => {
+    const srcEl = source === 'waypoint' ? waypointBarRef.current : pointChartScrollRef.current;
+    const dstEl = source === 'waypoint' ? pointChartScrollRef.current : waypointBarRef.current;
+    if (!srcEl || !dstEl) return;
+
+    const srcMax = Math.max(0, srcEl.scrollWidth - srcEl.clientWidth);
+    const dstMax = Math.max(0, dstEl.scrollWidth - dstEl.clientWidth);
+    if (dstMax <= 0) return;
+
+    const ratio = srcMax > 0 ? Math.max(0, Math.min(1, scrollLeftVal / srcMax)) : 0;
+    syncLockRef.current = source;
+    dstEl.scrollLeft = ratio * dstMax;
+    requestAnimationFrame(() => {
+      if (syncLockRef.current === source) {
+        syncLockRef.current = null;
+      }
+    });
+  };
+
   // Drag-to-scroll handlers for the horizontal waypoint bar
-  const handleBarMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handleWaypointBarMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     const bar = waypointBarRef.current;
     if (!bar) return;
 
-    dragStateRef.current = {
+    waypointDragRef.current = {
       isDown: true,
       startX: e.pageX - bar.offsetLeft,
       startScrollLeft: bar.scrollLeft,
       moved: false,
     };
-    setIsDraggingBar(true);
+    setIsDraggingWaypointBar(true);
   };
 
-  const handleBarMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!dragStateRef.current.isDown) return;
+  const handleWaypointBarMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!waypointDragRef.current.isDown) return;
     const bar = waypointBarRef.current;
     if (!bar) return;
 
     const x = e.pageX - bar.offsetLeft;
-    const deltaX = x - dragStateRef.current.startX;
+    const deltaX = x - waypointDragRef.current.startX;
     if (Math.abs(deltaX) > 5) {
-      dragStateRef.current.moved = true;
+      waypointDragRef.current.moved = true;
     }
-    if (dragStateRef.current.moved) {
+    if (waypointDragRef.current.moved) {
       e.preventDefault();
-      bar.scrollLeft = dragStateRef.current.startScrollLeft - deltaX * 1.2;
+      const nextScroll = waypointDragRef.current.startScrollLeft - deltaX * 1.2;
+      bar.scrollLeft = nextScroll;
+      syncHorizontalScroll('waypoint', nextScroll);
     }
   };
 
-  const endBarDrag = () => {
-    if (!dragStateRef.current.isDown) return;
-    dragStateRef.current.isDown = false;
-    setIsDraggingBar(false);
+  const endWaypointBarDrag = () => {
+    if (!waypointDragRef.current.isDown) return;
+    waypointDragRef.current.isDown = false;
+    setIsDraggingWaypointBar(false);
     setTimeout(() => {
-      dragStateRef.current.moved = false;
+      waypointDragRef.current.moved = false;
     }, 0);
+  };
+
+  const handleWaypointBarScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    if (syncLockRef.current === 'chart') return;
+    syncHorizontalScroll('waypoint', e.currentTarget.scrollLeft);
+  };
+
+  // Drag-to-scroll handlers for the point chart (slides Waypoint Bar along with it)
+  const handleChartMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const el = pointChartScrollRef.current;
+    if (!el) return;
+
+    chartDragRef.current = {
+      isDown: true,
+      startX: e.pageX - el.offsetLeft,
+      startScrollLeft: el.scrollLeft,
+      moved: false,
+    };
+    setIsDraggingChartBar(true);
+  };
+
+  const handleChartMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!chartDragRef.current.isDown) return;
+    const el = pointChartScrollRef.current;
+    if (!el) return;
+
+    const x = e.pageX - el.offsetLeft;
+    const deltaX = x - chartDragRef.current.startX;
+    if (Math.abs(deltaX) > 5) {
+      chartDragRef.current.moved = true;
+    }
+    if (chartDragRef.current.moved) {
+      e.preventDefault();
+      const nextScroll = chartDragRef.current.startScrollLeft - deltaX * 1.2;
+      el.scrollLeft = nextScroll;
+      syncHorizontalScroll('chart', nextScroll);
+    }
+  };
+
+  const endChartDrag = () => {
+    if (!chartDragRef.current.isDown) return;
+    chartDragRef.current.isDown = false;
+    setIsDraggingChartBar(false);
+    setTimeout(() => {
+      chartDragRef.current.moved = false;
+    }, 0);
+  };
+
+  const handleChartScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    if (syncLockRef.current === 'waypoint') return;
+    syncHorizontalScroll('chart', e.currentTarget.scrollLeft);
   };
 
   const handleCopyText = (text: string, key: string) => {
@@ -550,15 +711,15 @@ export default function AssetMap({
   const getPayloadTimeGap = (
     prevLog: any | null | undefined,
     currLog: any | null | undefined
-  ): { text: string; minutes: number | null; daysDecimal: number | null } => {
+  ): { text: string; minutes: number | null; daysDecimal: number | null; diffMs: number } => {
     if (!prevLog || !currLog) {
-      return { text: 'Start (N/A)', minutes: null, daysDecimal: null };
+      return { text: 'Start (N/A)', minutes: null, daysDecimal: null, diffMs: 0 };
     }
 
     const prevMs = getPayloadEpochMs(prevLog);
     const currMs = getPayloadEpochMs(currLog);
     if (prevMs <= 0 || currMs <= 0) {
-      return { text: 'N/A', minutes: null, daysDecimal: null };
+      return { text: 'N/A', minutes: null, daysDecimal: null, diffMs: 0 };
     }
 
     const diffMs = Math.max(0, currMs - prevMs);
@@ -571,6 +732,7 @@ export default function AssetMap({
         text: `${totalSeconds} ${totalSeconds === 1 ? 'sec' : 'secs'}`,
         minutes: minutesDecimal,
         daysDecimal,
+        diffMs,
       };
     }
 
@@ -587,6 +749,7 @@ export default function AssetMap({
       text: parts.join(' ') || '0m',
       minutes: minutesDecimal,
       daysDecimal,
+      diffMs,
     };
   };
 
@@ -981,6 +1144,7 @@ export default function AssetMap({
       .sort((a: any, b: any) => getGpsSortTime(a) - getGpsSortTime(b));
   }, [devices, targetTerminal]);
 
+  // Filtered waypoints based on the map's Date & Time Filter
   const terminalLogs = useMemo(() => {
     const startMs = startDateTime ? getNormalizedDate(startDateTime).getTime() : null;
     const endMs = endDateTime ? getNormalizedDate(endDateTime).getTime() + 59999 : null;
@@ -1061,11 +1225,78 @@ export default function AssetMap({
     });
   }, [terminalLogs]);
 
+  // All gaps across the filtered terminalLogs (same scope as Waypoint Box)
+  const gapChartData = useMemo(() => {
+    if (terminalLogs.length < 2) return null;
+
+    const points: MapGapPoint[] = [];
+
+    for (let i = 1; i < terminalLogs.length; i++) {
+      const log = terminalLogs[i];
+      const waypointNum = i + 1;
+      const isLatest = i === terminalLogs.length - 1;
+      const label = isLatest ? `Latest (#${waypointNum})` : `#${i} → #${waypointNum}`;
+      const lat = parseFloat(log.latitude);
+      const lng = parseFloat(log.longitude);
+
+      if (gapMode === 'KM') {
+        const legKm = distanceMetrics[i]?.legKm ?? 0;
+        points.push({
+          waypointNum,
+          lat,
+          lng,
+          label,
+          numericVal: legKm,
+          fullLabel: formatFullKm(legKm),
+          shortLabel: formatShortKm(legKm),
+        });
+      } else {
+        const diffMs = payloadTimeGaps[i]?.diffMs ?? 0;
+        points.push({
+          waypointNum,
+          lat,
+          lng,
+          label,
+          numericVal: diffMs,
+          fullLabel: formatDurationUnits(diffMs),
+          shortLabel: formatShortDurationLabel(diffMs),
+        });
+      }
+    }
+
+    if (points.length === 0) return null;
+
+    if (gapMode === 'KM') {
+      return {
+        points,
+        unitLabel: 'km',
+        latestLabel: points[points.length - 1].shortLabel,
+      };
+    }
+
+    const maxGapMs = Math.max(...points.map((p) => p.numericVal), 0);
+    const maxSecs = maxGapMs / 1000;
+    const maxMins = maxGapMs / (1000 * 60);
+    const maxHours = maxGapMs / (1000 * 60 * 60);
+
+    let unitLabel = 'd';
+    if (maxSecs < 60) unitLabel = 's';
+    else if (maxMins < 60) unitLabel = 'm';
+    else if (maxHours < 24) unitLabel = 'h';
+
+    return {
+      points,
+      unitLabel,
+      latestLabel: points[points.length - 1].shortLabel,
+    };
+  }, [terminalLogs, distanceMetrics, payloadTimeGaps, gapMode]);
+
   useEffect(() => {
     hasFittedBoundsRef.current = false;
     userInteractedRef.current = false;
     setIsPlaying(false);
     setCurrentPlaybackIndex(null);
+    setHoveredWaypointNum(null);
   }, [startDateTime, endDateTime]);
 
   useEffect(() => {
@@ -1120,6 +1351,7 @@ export default function AssetMap({
           text: 'Start (N/A)',
           minutes: null,
           daysDecimal: null,
+          diffMs: 0,
         };
 
         const markerColor = isOutside
@@ -1465,7 +1697,7 @@ export default function AssetMap({
   const latestTimeGapInfo =
     payloadTimeGaps.length > 0
       ? payloadTimeGaps[payloadTimeGaps.length - 1]
-      : { text: 'Start (N/A)', minutes: null, daysDecimal: null };
+      : { text: 'Start (N/A)', minutes: null, daysDecimal: null, diffMs: 0 };
   const latestBattery = getBatteryStats(latestLog?.battery_voltage);
   const activeDeviceName = targetTerminal ? getDeviceName(targetTerminal) : 'N/A';
   const expectedDeletePhrase = `DELETE DEVICE ${activeDeviceName}`;
@@ -1770,6 +2002,7 @@ export default function AssetMap({
           text: 'Start (N/A)',
           minutes: null,
           daysDecimal: null,
+          diffMs: 0,
         };
 
         const wpLabel = `#${idx + 1}`;
@@ -1925,6 +2158,7 @@ export default function AssetMap({
         }
       `}</style>
 
+      {/* Waypoint Bar Box */}
       <div className="bg-card border border-border p-3 rounded-xl shadow-xs space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-muted-foreground px-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -2000,12 +2234,13 @@ export default function AssetMap({
 
         <div
           ref={waypointBarRef}
-          onMouseDown={handleBarMouseDown}
-          onMouseMove={handleBarMouseMove}
-          onMouseUp={endBarDrag}
-          onMouseLeave={endBarDrag}
+          onMouseDown={handleWaypointBarMouseDown}
+          onMouseMove={handleWaypointBarMouseMove}
+          onMouseUp={endWaypointBarDrag}
+          onMouseLeave={endWaypointBarDrag}
+          onScroll={handleWaypointBarScroll}
           className={`waypoint-scroll-bar no-scrollbar flex flex-row items-center overflow-x-auto py-2 px-1 gap-2 whitespace-nowrap ${
-            isDraggingBar ? 'is-dragging' : ''
+            isDraggingWaypointBar ? 'is-dragging' : ''
           }`}
         >
           {terminalLogs.map((log: any, idx: number) => {
@@ -2018,11 +2253,13 @@ export default function AssetMap({
               : WAYPOINT_COLORS[idx % WAYPOINT_COLORS.length];
             const waypointNum = idx + 1;
             const isHighlighted = currentPlaybackIndex === idx;
+            const isHovered = hoveredWaypointNum === waypointNum;
             const legKm = distanceMetrics[idx]?.legKm ?? 0;
             const timeGapInfo = payloadTimeGaps[idx] || {
               text: 'Start (N/A)',
               minutes: null,
               daysDecimal: null,
+              diffMs: 0,
             };
 
             const transmitTimeAgo = getServerTimeAgo(log.timestamp_my);
@@ -2053,8 +2290,12 @@ export default function AssetMap({
                 )}
                 <button
                   type="button"
+                  onMouseEnter={() => setHoveredWaypointNum(waypointNum)}
+                  onMouseLeave={() =>
+                    setHoveredWaypointNum((prev) => (prev === waypointNum ? null : prev))
+                  }
                   onClick={() => {
-                    if (dragStateRef.current.moved) return;
+                    if (waypointDragRef.current.moved) return;
                     handleZoomToWaypoint(
                       waypointNum,
                       parseFloat(log.latitude),
@@ -2064,7 +2305,7 @@ export default function AssetMap({
                   className={`waypoint-item group flex items-center gap-2.5 border px-3 py-1.5 rounded-lg transition-all shadow-2xs shrink-0 ${
                     isOutside
                       ? 'bg-red-500/10 border-red-500/50 hover:bg-red-500/15'
-                      : isHighlighted
+                      : isHighlighted || isHovered
                       ? 'bg-primary/10 border-primary ring-2 ring-primary/30'
                       : 'bg-background hover:bg-muted/80 border-border'
                   }`}
@@ -2107,6 +2348,166 @@ export default function AssetMap({
           })}
         </div>
       </div>
+
+      {/* Point Chart Box (Synced slide & hover with Waypoint Box, all filtered gaps) */}
+      {gapChartData && gapChartData.points.length > 0 && (() => {
+        const { points, unitLabel, latestLabel } = gapChartData;
+        const values = points.map((p) => p.numericVal);
+        const maxVal = Math.max(...values, 0.0001);
+        const minVal = Math.min(...values, 0);
+        const span = Math.max(maxVal - minVal, 0.0001);
+
+        const stepPx = 56;
+        const padX = 28;
+        const padTop = 20;
+        const padBottom = 10;
+        const height = 64;
+        const plotH = height - padTop - padBottom;
+        const chartWidth = Math.max(
+          640,
+          padX * 2 + Math.max(points.length - 1, 1) * stepPx
+        );
+        const plotW = chartWidth - padX * 2;
+
+        const coords = points.map((p, idx) => {
+          const x =
+            points.length === 1
+              ? chartWidth / 2
+              : padX + (idx / (points.length - 1)) * plotW;
+          const norm = (values[idx] - minVal) / span;
+          const y = padTop + plotH - norm * plotH;
+          return { x, y, point: p };
+        });
+
+        const linePointsStr = coords
+          .map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`)
+          .join(' ');
+
+        return (
+          <div
+            className="bg-card border border-border p-3 rounded-xl shadow-xs space-y-1.5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 text-xs font-mono text-muted-foreground px-1">
+              <div className="relative inline-flex items-center">
+                <select
+                  value={gapMode}
+                  onChange={(e) => {
+                    e.stopPropagation();
+                    setGapMode(e.target.value as GapMetricMode);
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                  aria-label="Select gap chart metric"
+                  className="bg-background hover:bg-muted/60 text-foreground border border-border rounded-md px-2 py-1 pr-6 text-xs font-mono font-semibold appearance-none cursor-pointer focus:outline-none focus:ring-1 focus:ring-ring"
+                >
+                  <option value="TIME" className="bg-card text-foreground">
+                    All {points.length} gaps ({unitLabel})
+                  </option>
+                  <option value="KM" className="bg-card text-foreground">
+                    All {points.length} gaps (km)
+                  </option>
+                </select>
+                <span className="pointer-events-none absolute right-2 text-[9px] text-muted-foreground">
+                  ▼
+                </span>
+              </div>
+              <span className="font-semibold text-foreground">{latestLabel}</span>
+            </div>
+
+            <div
+              ref={pointChartScrollRef}
+              onMouseDown={handleChartMouseDown}
+              onMouseMove={handleChartMouseMove}
+              onMouseUp={endChartDrag}
+              onMouseLeave={() => {
+                endChartDrag();
+                setHoveredWaypointNum(null);
+              }}
+              onScroll={handleChartScroll}
+              className={`waypoint-scroll-bar no-scrollbar overflow-x-auto ${
+                isDraggingChartBar ? 'is-dragging' : ''
+              }`}
+            >
+              <svg
+                viewBox={`0 0 ${chartWidth} ${height}`}
+                className="w-full min-w-full h-16 overflow-visible block"
+                style={{ width: points.length > 10 ? `${chartWidth}px` : '100%' }}
+                aria-label="Filtered payload gap point chart"
+              >
+                {coords.length > 1 && (
+                  <polyline
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    className="text-muted-foreground/50"
+                    points={linePointsStr}
+                  />
+                )}
+                {coords.map((c, idx) => {
+                  const isLast = idx === coords.length - 1;
+                  const isHovered = hoveredWaypointNum === c.point.waypointNum;
+                  const isSelectedWp = currentPlaybackIndex === c.point.waypointNum - 1;
+                  const labelY = Math.max(10, c.y - 7);
+                  return (
+                    <g
+                      key={c.point.waypointNum}
+                      className="waypoint-item"
+                      onMouseEnter={() => setHoveredWaypointNum(c.point.waypointNum)}
+                      onMouseLeave={() =>
+                        setHoveredWaypointNum((prev) =>
+                          prev === c.point.waypointNum ? null : prev
+                        )
+                      }
+                      onClick={() => {
+                        if (chartDragRef.current.moved) return;
+                        handleZoomToWaypoint(
+                          c.point.waypointNum,
+                          c.point.lat,
+                          c.point.lng
+                        );
+                      }}
+                    >
+                      <title>{`${c.point.label}: ${c.point.fullLabel} (Click to focus)`}</title>
+                      <text
+                        x={c.x}
+                        y={labelY}
+                        textAnchor="middle"
+                        fontSize={isHovered ? '11' : '10'}
+                        className={
+                          isHovered
+                            ? 'fill-primary font-mono font-bold'
+                            : isLast
+                            ? 'fill-emerald-400 font-mono font-bold'
+                            : isSelectedWp
+                            ? 'fill-primary font-mono font-semibold'
+                            : 'fill-muted-foreground font-mono'
+                        }
+                      >
+                        {c.point.shortLabel}
+                      </text>
+                      <circle
+                        cx={c.x}
+                        cy={c.y}
+                        r={isHovered ? 5.2 : isLast ? 4.2 : 3.2}
+                        className={
+                          isHovered
+                            ? 'fill-primary stroke-background'
+                            : isLast
+                            ? 'fill-emerald-500 stroke-background'
+                            : isSelectedWp
+                            ? 'fill-primary stroke-background'
+                            : 'fill-muted-foreground stroke-background'
+                        }
+                        strokeWidth="1.3"
+                      />
+                    </g>
+                  );
+                })}
+              </svg>
+            </div>
+          </div>
+        );
+      })()}
 
       <div
         ref={mapWrapperRef}
