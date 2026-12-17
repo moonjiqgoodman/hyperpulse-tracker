@@ -16,6 +16,7 @@ export default function LoginPage() {
   const router = useRouter();
 
   const passwordInputRef = useRef<HTMLInputElement>(null);
+  const qrAttemptedRef = useRef(false);
 
   useEffect(() => {
     const inputElement = passwordInputRef.current;
@@ -44,6 +45,44 @@ export default function LoginPage() {
       root.classList.add('dark');
     }
   }, []);
+
+  // Automatically verify ?qr= token via /api/auth/qr-login when opening /login?qr=...
+  useEffect(() => {
+    if (qrAttemptedRef.current) return;
+
+    const params = new URLSearchParams(window.location.search);
+    const qrToken = params.get('qr');
+    if (!qrToken) return;
+
+    qrAttemptedRef.current = true;
+    setError('');
+    setLoading(true);
+
+    (async () => {
+      try {
+        const res = await fetch('/api/auth/qr-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: qrToken }),
+        });
+
+        const data = await res.json();
+
+        if (res.ok && data.success) {
+          localStorage.setItem('isAuthenticated', 'true');
+          localStorage.setItem('userEmail', data.email);
+          router.push('/');
+        } else {
+          setError(data.message || 'Invalid or expired QR login code');
+          setLoading(false);
+        }
+      } catch (err) {
+        console.error('QR login request error:', err);
+        setError('Failed to verify QR login token');
+        setLoading(false);
+      }
+    })();
+  }, [router]);
 
   const toggleTheme = () => {
     const root = document.documentElement;
@@ -123,7 +162,7 @@ export default function LoginPage() {
             </div>
           </div>
           <span className="text-xs tracking-wider text-foreground font-mono uppercase font-bold leading-tight">
-            DUAL-LINK TRACKER
+            DUAL-LINK ASSET TRACKER
           </span>
         </div>
 
