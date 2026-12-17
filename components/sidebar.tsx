@@ -503,17 +503,29 @@ export default function Sidebar({
               v1.2
             </span>
 
-            <div className="relative w-36 h-8 flex items-center justify-center mt-1">
-              <Image
-                src="/ipinfra_logo.png"
-                alt="Logo"
-                fill
-                className="object-contain"
-                priority
-              />
+            <div className="inline-flex items-center justify-center gap-2.5 mt-1">
+              <div className="relative w-20 h-9 flex items-center justify-center shrink-0">
+                <Image
+                  src="/ipinfra_logo.png"
+                  alt="IPInfra Logo"
+                  fill
+                  className="object-contain"
+                  priority
+                />
+              </div>
+              <span className="h-7 w-px bg-border shrink-0" aria-hidden="true" />
+              <div className="relative w-12 h-12 flex items-center justify-center shrink-0">
+                <Image
+                  src="/perhililitan_logo.jpg"
+                  alt="Perhilitan Logo"
+                  fill
+                  className="object-contain rounded-xs"
+                  priority
+                />
+              </div>
             </div>
-            <span className="text-[9px] tracking-widest text-foreground font-mono uppercase font-bold leading-tight">
-              SATELLITE TRACKER
+            <span className="text-[10px] tracking-wider text-foreground font-mono uppercase font-bold leading-tight">
+              DUAL-LINK TRACKER
             </span>
           </div>
 
