@@ -24,6 +24,7 @@ import {
   faRotateRight,
   faClock,
   faXmark,
+  faBan,
 } from '@fortawesome/free-solid-svg-icons';
 import Sidebar from '@/components/sidebar';
 
@@ -46,7 +47,8 @@ interface TelemetryLog {
 const QR_TTL_SECONDS = 300; // 5 minutes
 const TEMP_EMAIL_REGEX = /^user(\d+)@ipinfra\.com\.my$/i;
 
-function isTemporaryAccount(email: string): boolean {
+function isTemporaryAccount(email: string | null | undefined): boolean {
+  if (!email) return false;
   return TEMP_EMAIL_REGEX.test(email.trim());
 }
 
@@ -110,6 +112,8 @@ export default function UserManagementPage() {
   const dropdownRef = useRef<HTMLDivElement>(null);
   const router = useRouter();
 
+  const isCurrentUserTemp = isTemporaryAccount(currentUserEmail);
+
   const getNextTempEmail = (existingUsers: UserAccount[]) => {
     let maxNum = 0;
     existingUsers.forEach((u) => {
@@ -158,7 +162,7 @@ export default function UserManagementPage() {
   // Fetch existing DB expiry if still valid, or rotate in DB when expired / forceRotate = true
   const syncTemporaryQr = async (targetEmail: string, forceRotate = false) => {
     const normalized = targetEmail.trim().toLowerCase();
-    if (!isTemporaryAccount(normalized)) return;
+    if (!isTemporaryAccount(normalized) || isCurrentUserTemp) return;
 
     setQrModalUser(normalized);
     setQrSyncing(true);
@@ -185,7 +189,6 @@ export default function UserManagementPage() {
       setQrSyncing(false);
     }
 
-    // Fallback if /api/users/qr isn't wired to DB yet
     const fallbackExpiresAt = Date.now() + QR_TTL_SECONDS * 1000;
     setQrExpiresAt(fallbackExpiresAt);
     setQrSecondsLeft(QR_TTL_SECONDS);
@@ -194,7 +197,7 @@ export default function UserManagementPage() {
 
   // Tick down every second while modal is open; rotate in DB when reaching 0
   useEffect(() => {
-    if (!qrModalUser || !qrExpiresAt) return;
+    if (!qrModalUser || !qrExpiresAt || isCurrentUserTemp) return;
 
     const interval = setInterval(() => {
       const remaining = Math.max(0, Math.ceil((qrExpiresAt - Date.now()) / 1000));
@@ -207,7 +210,7 @@ export default function UserManagementPage() {
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [qrModalUser, qrExpiresAt]);
+  }, [qrModalUser, qrExpiresAt, isCurrentUserTemp]);
 
   const toggleTheme = () => {
     const root = document.documentElement;
@@ -229,11 +232,18 @@ export default function UserManagementPage() {
   };
 
   const fetchData = async () => {
+    const activeEmail = currentUserEmail ?? localStorage.getItem('userEmail');
+    const tempSession = isTemporaryAccount(activeEmail);
+
     try {
-      const res = await fetch('/api/users');
-      if (res.ok) {
-        const data = await res.json();
-        setUsers(data.users || []);
+      if (tempSession) {
+        setUsers([]);
+      } else {
+        const res = await fetch('/api/users');
+        if (res.ok) {
+          const data = await res.json();
+          setUsers(data.users || []);
+        }
       }
 
       const logRes = await fetch('/api/webhook/myriota');
@@ -251,9 +261,10 @@ export default function UserManagementPage() {
   useEffect(() => {
     if (!isAuthenticated) return;
     fetchData();
-  }, [isAuthenticated]);
+  }, [isAuthenticated, currentUserEmail]);
 
   const handleSelectMode = (mode: 'standard' | 'temporary') => {
+    if (isCurrentUserTemp) return;
     setAccountMode(mode);
     setMessage(null);
     if (mode === 'temporary') {
@@ -267,6 +278,14 @@ export default function UserManagementPage() {
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCurrentUserTemp) {
+      setMessage({
+        type: 'error',
+        text: 'Temporary accounts cannot view anything or perform actions.',
+      });
+      return;
+    }
+
     const finalEmail =
       accountMode === 'temporary' ? getNextTempEmail(users) : email.trim();
     const finalPassword =
@@ -325,7 +344,7 @@ export default function UserManagementPage() {
   };
 
   const handleResetPassword = async (userId: number, userEmail: string) => {
-    if (!currentUserEmail) return;
+    if (!currentUserEmail || isCurrentUserTemp) return;
     if (!confirm(`Are you sure you want to reset password for ${userEmail}?`)) return;
 
     try {
@@ -352,7 +371,7 @@ export default function UserManagementPage() {
   };
 
   const handleDeleteUser = async (userId: number, userEmail: string) => {
-    if (!currentUserEmail) return;
+    if (!currentUserEmail || isCurrentUserTemp) return;
     if (!confirm(`Are you sure you want to delete user ${userEmail}?`)) return;
 
     try {
@@ -483,347 +502,373 @@ export default function UserManagementPage() {
 
         {/* Content Body */}
         <div className="flex-1 p-4 md:p-6 max-w-4xl w-full mx-auto space-y-6">
-          {message && (
-            <div
-              className={`p-3 rounded-md text-xs font-medium border flex items-center justify-between ${
-                message.type === 'success'
-                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
-                  : 'bg-destructive/10 text-destructive border-destructive/20'
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                <FontAwesomeIcon
-                  icon={message.type === 'success' ? faCheckCircle : faExclamationTriangle}
-                  className="h-3.5 w-3.5 shrink-0"
-                />
-                <span>{message.text}</span>
+          {isCurrentUserTemp ? (
+            <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-6 text-center space-y-3">
+              <div className="mx-auto h-10 w-10 rounded-full bg-destructive/15 text-destructive flex items-center justify-center">
+                <FontAwesomeIcon icon={faBan} className="h-4 w-4" />
               </div>
-              <button
-                onClick={() => setMessage(null)}
-                className="text-[10px] opacity-70 hover:opacity-100 font-mono cursor-pointer"
-              >
-                Dismiss
-              </button>
-            </div>
-          )}
-
-          {tempCredentials && (
-            <div className="p-4 rounded-lg bg-primary/10 border border-primary/20 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-primary flex items-center gap-1.5">
-                  <FontAwesomeIcon icon={faKey} /> Credentials for {tempCredentials.email}
-                </span>
+              <h2 className="text-sm font-bold text-destructive">
+                Temporary Account Restricted
+              </h2>
+              <p className="text-xs font-mono text-foreground max-w-md mx-auto leading-relaxed">
+                You cannot
+                view anything or perform any actions.
+              </p>
+              <div className="pt-1">
                 <button
-                  onClick={() => setTempCredentials(null)}
-                  className="text-[10px] text-muted-foreground hover:text-foreground font-mono cursor-pointer"
+                  type="button"
+                  onClick={() => router.push('/')}
+                  className="px-4 py-1.5 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition-colors cursor-pointer"
                 >
-                  Close
+                  Back to Dashboard
                 </button>
               </div>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-background/80 p-3 rounded-md border border-border">
-                <div className="font-mono text-xs">
-                  <div>
-                    <span className="text-muted-foreground">Email:</span> {tempCredentials.email}
+            </div>
+          ) : (
+            <>
+              {message && (
+                <div
+                  className={`p-3 rounded-md text-xs font-medium border flex items-center justify-between ${
+                    message.type === 'success'
+                      ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
+                      : 'bg-destructive/10 text-destructive border-destructive/20'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <FontAwesomeIcon
+                      icon={message.type === 'success' ? faCheckCircle : faExclamationTriangle}
+                      className="h-3.5 w-3.5 shrink-0"
+                    />
+                    <span>{message.text}</span>
                   </div>
-                  <div>
-                    <span className="text-muted-foreground">Password:</span>{' '}
-                    <span className="text-foreground font-bold">{tempCredentials.pass}</span>
+                  <button
+                    onClick={() => setMessage(null)}
+                    className="text-[10px] opacity-70 hover:opacity-100 font-mono cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              {tempCredentials && (
+                <div className="p-4 rounded-lg bg-primary/10 border border-primary/20 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-primary flex items-center gap-1.5">
+                      <FontAwesomeIcon icon={faKey} /> Credentials for {tempCredentials.email}
+                    </span>
+                    <button
+                      onClick={() => setTempCredentials(null)}
+                      className="text-[10px] text-muted-foreground hover:text-foreground font-mono cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-background/80 p-3 rounded-md border border-border">
+                    <div className="font-mono text-xs">
+                      <div>
+                        <span className="text-muted-foreground">Email:</span> {tempCredentials.email}
+                      </div>
+                      <div>
+                        <span className="text-muted-foreground">Password:</span>{' '}
+                        <span className="text-foreground font-bold">{tempCredentials.pass}</span>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {tempCredentials.isTemporary && (
+                        <button
+                          onClick={() => syncTemporaryQr(tempCredentials.email, false)}
+                          className="px-3 py-1 bg-amber-500/15 text-amber-600 dark:text-amber-400 hover:bg-amber-500/25 border border-amber-500/30 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <FontAwesomeIcon icon={faQrcode} className="h-3 w-3" />
+                          <span>View QR (5m)</span>
+                        </button>
+                      )}
+                      <button
+                        onClick={() => {
+                          navigator.clipboard.writeText(tempCredentials.pass);
+                          alert('Password copied!');
+                        }}
+                        className="px-3 py-1 bg-secondary text-secondary-foreground hover:bg-secondary/80 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <FontAwesomeIcon icon={faCopy} className="h-3 w-3" />
+                        <span>Copy Password</span>
+                      </button>
+                      <button
+                        onClick={() =>
+                          handleShareCredentials(tempCredentials.email, tempCredentials.pass)
+                        }
+                        className="px-3 py-1 bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <FontAwesomeIcon icon={faShareNodes} className="h-3 w-3" />
+                        <span>Share Details</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  {tempCredentials.isTemporary && (
+              )}
+
+              {/* Create Account Form (Standard vs Temporary) */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-2">
+                    <span className="h-1.5 w-1.5 rounded-full bg-primary" />
+                    Create Account
+                  </h2>
+
+                  <div className="inline-flex rounded-md border border-border bg-card p-0.5 text-[11px] font-medium">
                     <button
-                      onClick={() => syncTemporaryQr(tempCredentials.email, false)}
-                      className="px-3 py-1 bg-amber-500/15 text-amber-600 dark:text-amber-400 hover:bg-amber-500/25 border border-amber-500/30 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 cursor-pointer"
+                      type="button"
+                      onClick={() => handleSelectMode('standard')}
+                      className={`px-2.5 py-1 rounded transition-colors cursor-pointer ${
+                        accountMode === 'standard'
+                          ? 'bg-primary text-primary-foreground font-semibold'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      Username & Password
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectMode('temporary')}
+                      className={`px-2.5 py-1 rounded transition-colors flex items-center gap-1.5 cursor-pointer ${
+                        accountMode === 'temporary'
+                          ? 'bg-amber-500 text-black font-semibold'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
                     >
                       <FontAwesomeIcon icon={faQrcode} className="h-3 w-3" />
-                      <span>View QR (5m)</span>
+                      <span>Temporary (5m QR)</span>
                     </button>
-                  )}
-                  <button
-                    onClick={() => {
-                      navigator.clipboard.writeText(tempCredentials.pass);
-                      alert('Password copied!');
-                    }}
-                    className="px-3 py-1 bg-secondary text-secondary-foreground hover:bg-secondary/80 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <FontAwesomeIcon icon={faCopy} className="h-3 w-3" />
-                    <span>Copy Password</span>
-                  </button>
-                  <button
-                    onClick={() =>
-                      handleShareCredentials(tempCredentials.email, tempCredentials.pass)
-                    }
-                    className="px-3 py-1 bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <FontAwesomeIcon icon={faShareNodes} className="h-3 w-3" />
-                    <span>Share Details</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Create Account Form (Standard vs Temporary) */}
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-2">
-                <span className="h-1.5 w-1.5 rounded-full bg-primary" />
-                Create Account
-              </h2>
-
-              <div className="inline-flex rounded-md border border-border bg-card p-0.5 text-[11px] font-medium">
-                <button
-                  type="button"
-                  onClick={() => handleSelectMode('standard')}
-                  className={`px-2.5 py-1 rounded transition-colors cursor-pointer ${
-                    accountMode === 'standard'
-                      ? 'bg-primary text-primary-foreground font-semibold'
-                      : 'text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  Username & Password
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSelectMode('temporary')}
-                  className={`px-2.5 py-1 rounded transition-colors flex items-center gap-1.5 cursor-pointer ${
-                    accountMode === 'temporary'
-                      ? 'bg-amber-500 text-black font-semibold'
-                      : 'text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  <FontAwesomeIcon icon={faQrcode} className="h-3 w-3" />
-                  <span>Temporary (5m QR)</span>
-                </button>
-              </div>
-            </div>
-
-            <form
-              onSubmit={handleCreateUser}
-              className="border border-border rounded-lg bg-card p-4 space-y-3"
-            >
-              {accountMode === 'temporary' ? (
-                <div className="space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-[11px] font-medium text-muted-foreground mb-1">
-                        Generated Temporary Email
-                      </label>
-                      <input
-                        type="text"
-                        readOnly
-                        value={email || getNextTempEmail(users)}
-                        className="w-full bg-muted/60 text-xs text-foreground px-3 py-2 rounded-md border border-input font-mono select-all"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-muted-foreground mb-1">
-                        Generated Random Password
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          readOnly
-                          value={password}
-                          className="w-full bg-muted/60 text-xs text-foreground px-3 py-2 rounded-md border border-input font-mono select-all"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setPassword(generateRandomPassword(12))}
-                          className="px-2.5 py-2 rounded-md border border-border bg-background hover:bg-muted text-xs text-foreground transition-colors cursor-pointer shrink-0"
-                          title="Regenerate random password"
-                        >
-                          <FontAwesomeIcon icon={faRotateRight} className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                  <p className="text-[11px] text-amber-600 dark:text-amber-400 font-mono flex items-center gap-1.5">
-                    <FontAwesomeIcon icon={faClock} className="h-3 w-3 shrink-0" />
-                    <span>
-                      Temporary accounts include QR login that automatically resets every 5 minutes.
-                      Standard accounts do not have QR login.
-                    </span>
-                  </p>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-medium text-muted-foreground mb-1">
-                      Email Address
-                    </label>
-                    <input
-                      type="email"
-                      required
-                      placeholder="user@ipinfra.com.my"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      className="w-full bg-background text-xs text-foreground px-3 py-2 rounded-md border border-input focus:outline-none focus:ring-1 focus:ring-ring"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-muted-foreground mb-1">
-                      Initial Password
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      placeholder="**************"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      className="w-full bg-background text-xs text-foreground px-3 py-2 rounded-md border border-input focus:outline-none focus:ring-1 focus:ring-ring font-mono"
-                    />
                   </div>
                 </div>
-              )}
 
-              <div className="flex justify-end pt-1">
-                <button
-                  type="submit"
-                  disabled={isCreating}
-                  className="px-4 py-1.5 bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                <form
+                  onSubmit={handleCreateUser}
+                  className="border border-border rounded-lg bg-card p-4 space-y-3"
                 >
-                  <FontAwesomeIcon icon={faUserPlus} className="h-3 w-3" />
-                  <span>
-                    {isCreating
-                      ? 'Creating...'
-                      : accountMode === 'temporary'
-                      ? 'Create Temporary Account'
-                      : 'Create Account'}
-                  </span>
-                </button>
-              </div>
-            </form>
-          </div>
-
-          {/* Existing Users List */}
-          <div className="space-y-2 pt-2">
-            <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-2">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-              Registered Accounts ({users.length})
-            </h2>
-
-            <div className="border border-border rounded-lg bg-card overflow-hidden">
-              {loading ? (
-                <div className="p-6 text-center text-xs font-mono text-muted-foreground animate-pulse">
-                  Loading users...
-                </div>
-              ) : users.length === 0 ? (
-                <div className="p-6 text-center text-xs text-muted-foreground">
-                  No accounts found.
-                </div>
-              ) : (
-                <div className="divide-y divide-border">
-                  {users.map((user) => {
-                    const isSeniorAdmin = user.id === 1;
-                    const isSelf =
-                      user.email.toLowerCase() === currentUserEmail?.toLowerCase();
-                    const canModify = isActorSeniorAdmin && !isSelf;
-                    const isTempUser = isTemporaryAccount(user.email);
-
-                    return (
-                      <div
-                        key={user.id}
-                        className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                      >
+                  {accountMode === 'temporary' ? (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-xs font-bold text-foreground font-mono">
-                              {user.email}
-                            </span>
-                            {isTempUser && (
-                              <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30 font-semibold">
-                                TEMP QR (5m)
-                              </span>
-                            )}
-                            {isSelf && (
-                              <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-primary/10 text-primary border border-primary/20">
-                                You
-                              </span>
-                            )}
-                            {isSeniorAdmin && (
-                              <span
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30 text-[10px] font-semibold tracking-wide"
-                                title="Senior Administrator (Protected)"
-                              >
-                                <FontAwesomeIcon
-                                  icon={faShieldHalved}
-                                  className="h-3 w-3 text-amber-500"
-                                />
-                              </span>
-                            )}
-                          </div>
-                          <span className="text-[10px] text-muted-foreground font-mono mt-0.5 block">
-                            Created: {new Date(user.created_at).toLocaleDateString()}
-                          </span>
+                          <label className="block text-[11px] font-medium text-muted-foreground mb-1">
+                            Generated Temporary Email
+                          </label>
+                          <input
+                            type="text"
+                            readOnly
+                            value={email || getNextTempEmail(users)}
+                            className="w-full bg-muted/60 text-xs text-foreground px-3 py-2 rounded-md border border-input font-mono select-all"
+                          />
                         </div>
-
-                        <div className="flex flex-wrap items-center gap-2">
-                          {isTempUser && (
+                        <div>
+                          <label className="block text-[11px] font-medium text-muted-foreground mb-1">
+                            Generated Random Password
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              readOnly
+                              value={password}
+                              className="w-full bg-muted/60 text-xs text-foreground px-3 py-2 rounded-md border border-input font-mono select-all"
+                            />
                             <button
                               type="button"
-                              onClick={() => syncTemporaryQr(user.email, false)}
-                              className="px-2.5 py-1 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 shrink-0 bg-amber-500/15 text-amber-600 dark:text-amber-400 hover:bg-amber-500/25 border border-amber-500/30 cursor-pointer"
-                              title="View temporary QR code (resets every 5 minutes)"
+                              onClick={() => setPassword(generateRandomPassword(12))}
+                              className="px-2.5 py-2 rounded-md border border-border bg-background hover:bg-muted text-xs text-foreground transition-colors cursor-pointer shrink-0"
+                              title="Regenerate random password"
                             >
-                              <FontAwesomeIcon icon={faQrcode} className="h-3 w-3" />
-                              <span>View QR</span>
+                              <FontAwesomeIcon icon={faRotateRight} className="h-3.5 w-3.5" />
                             </button>
-                          )}
-
-                          <button
-                            onClick={() => handleResetPassword(user.id, user.email)}
-                            disabled={!canModify}
-                            className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 shrink-0 ${
-                              !canModify
-                                ? 'opacity-40 cursor-not-allowed bg-muted text-muted-foreground border border-border'
-                                : 'bg-secondary text-secondary-foreground hover:bg-secondary/80 cursor-pointer'
-                            }`}
-                            title={
-                              isSelf
-                                ? 'You cannot reset your own password here'
-                                : !isActorSeniorAdmin
-                                ? 'Only ID 1 can reset passwords'
-                                : 'Reset password'
-                            }
-                          >
-                            <FontAwesomeIcon icon={faKey} className="h-3 w-3" />
-                            <span>Reset Password</span>
-                          </button>
-
-                          <button
-                            onClick={() => handleDeleteUser(user.id, user.email)}
-                            disabled={!canModify || isSeniorAdmin}
-                            className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 shrink-0 ${
-                              !canModify || isSeniorAdmin
-                                ? 'opacity-40 cursor-not-allowed bg-muted text-muted-foreground border border-border'
-                                : 'bg-destructive/10 text-destructive hover:bg-destructive/20 border border-destructive/20 cursor-pointer'
-                            }`}
-                            title={
-                              isSelf
-                                ? 'You cannot delete your own account'
-                                : isSeniorAdmin
-                                ? 'Senior admin account cannot be deleted'
-                                : 'Delete account'
-                            }
-                          >
-                            <FontAwesomeIcon icon={faTrash} className="h-3 w-3" />
-                            <span>Delete</span>
-                          </button>
+                          </div>
                         </div>
                       </div>
-                    );
-                  })}
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400 font-mono flex items-center gap-1.5">
+                        <FontAwesomeIcon icon={faClock} className="h-3 w-3 shrink-0" />
+                        <span>
+                          Temporary accounts include QR login that automatically resets every 5 minutes.
+                          Standard accounts do not have QR login.
+                        </span>
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-medium text-muted-foreground mb-1">
+                          Email Address
+                        </label>
+                        <input
+                          type="email"
+                          required
+                          placeholder="user@ipinfra.com.my"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          className="w-full bg-background text-xs text-foreground px-3 py-2 rounded-md border border-input focus:outline-none focus:ring-1 focus:ring-ring"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-muted-foreground mb-1">
+                          Initial Password
+                        </label>
+                        <input
+                          type="password"
+                          required
+                          placeholder="**************"
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          className="w-full bg-background text-xs text-foreground px-3 py-2 rounded-md border border-input focus:outline-none focus:ring-1 focus:ring-ring font-mono"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="submit"
+                      disabled={isCreating}
+                      className="px-4 py-1.5 bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <FontAwesomeIcon icon={faUserPlus} className="h-3 w-3" />
+                      <span>
+                        {isCreating
+                          ? 'Creating...'
+                          : accountMode === 'temporary'
+                          ? 'Create Temporary Account'
+                          : 'Create Account'}
+                      </span>
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              {/* Existing Users List */}
+              <div className="space-y-2 pt-2">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-2">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                  Registered Accounts ({users.length})
+                </h2>
+
+                <div className="border border-border rounded-lg bg-card overflow-hidden">
+                  {loading ? (
+                    <div className="p-6 text-center text-xs font-mono text-muted-foreground animate-pulse">
+                      Loading users...
+                    </div>
+                  ) : users.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-muted-foreground">
+                      No accounts found.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-border">
+                      {users.map((user) => {
+                        const isSeniorAdmin = user.id === 1;
+                        const isSelf =
+                          user.email.toLowerCase() === currentUserEmail?.toLowerCase();
+                        const canModify = isActorSeniorAdmin && !isSelf;
+                        const isTempUser = isTemporaryAccount(user.email);
+
+                        return (
+                          <div
+                            key={user.id}
+                            className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                          >
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-xs font-bold text-foreground font-mono">
+                                  {user.email}
+                                </span>
+                                {isTempUser && (
+                                  <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30 font-semibold">
+                                    TEMP QR (5m)
+                                  </span>
+                                )}
+                                {isSelf && (
+                                  <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-primary/10 text-primary border border-primary/20">
+                                    You
+                                  </span>
+                                )}
+                                {isSeniorAdmin && (
+                                  <span
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30 text-[10px] font-semibold tracking-wide"
+                                    title="Senior Administrator (Protected)"
+                                  >
+                                    <FontAwesomeIcon
+                                      icon={faShieldHalved}
+                                      className="h-3 w-3 text-amber-500"
+                                    />
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-[10px] text-muted-foreground font-mono mt-0.5 block">
+                                Created: {new Date(user.created_at).toLocaleDateString()}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              {isTempUser && (
+                                <button
+                                  type="button"
+                                  onClick={() => syncTemporaryQr(user.email, false)}
+                                  className="px-2.5 py-1 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 shrink-0 bg-amber-500/15 text-amber-600 dark:text-amber-400 hover:bg-amber-500/25 border border-amber-500/30 cursor-pointer"
+                                  title="View temporary QR code (resets every 5 minutes)"
+                                >
+                                  <FontAwesomeIcon icon={faQrcode} className="h-3 w-3" />
+                                  <span>View QR</span>
+                                </button>
+                              )}
+
+                              <button
+                                onClick={() => handleResetPassword(user.id, user.email)}
+                                disabled={!canModify}
+                                className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 shrink-0 ${
+                                  !canModify
+                                    ? 'opacity-40 cursor-not-allowed bg-muted text-muted-foreground border border-border'
+                                    : 'bg-secondary text-secondary-foreground hover:bg-secondary/80 cursor-pointer'
+                                }`}
+                                title={
+                                  isSelf
+                                    ? 'You cannot reset your own password here'
+                                    : !isActorSeniorAdmin
+                                    ? 'Only ID 1 can reset passwords'
+                                    : 'Reset password'
+                                }
+                              >
+                                <FontAwesomeIcon icon={faKey} className="h-3 w-3" />
+                                <span>Reset Password</span>
+                              </button>
+
+                              <button
+                                onClick={() => handleDeleteUser(user.id, user.email)}
+                                disabled={!canModify || isSeniorAdmin}
+                                className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 shrink-0 ${
+                                  !canModify || isSeniorAdmin
+                                    ? 'opacity-40 cursor-not-allowed bg-muted text-muted-foreground border border-border'
+                                    : 'bg-destructive/10 text-destructive hover:bg-destructive/20 border border-destructive/20 cursor-pointer'
+                                }`}
+                                title={
+                                  isSelf
+                                    ? 'You cannot delete your own account'
+                                    : isSeniorAdmin
+                                    ? 'Senior admin account cannot be deleted'
+                                    : 'Delete account'
+                                }
+                              >
+                                <FontAwesomeIcon icon={faTrash} className="h-3 w-3" />
+                                <span>Delete</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-          </div>
+              </div>
+            </>
+          )}
         </div>
       </main>
 
       {/* Temporary Account 5-Minute Rotating QR Modal */}
-      {qrModalUser && (
+      {qrModalUser && !isCurrentUserTemp && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-sm rounded-xl border border-border bg-card text-card-foreground p-5 shadow-xl space-y-4">
             <div className="flex items-start justify-between gap-2">
