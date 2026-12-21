@@ -6,12 +6,32 @@ import os
 import struct
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import paho.mqtt.client as mqtt
 import requests
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from meshtastic.protobuf import mesh_pb2, mqtt_pb2, portnums_pb2
+
+
+def _load_dotenv_if_present() -> None:
+    env_path = Path(__file__).resolve().parent / ".env"
+    if not env_path.is_file():
+        return
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        os.environ.setdefault(key, val)
+
+
+_load_dotenv_if_present()
 
 # --- Configuration via Environment Variables ---
 MQTT_BROKER = os.getenv("MQTT_BROKER", "broker.emqx.io")
@@ -24,7 +44,9 @@ HUTAN_PSK_B64 = os.getenv("HUTAN_PSK_B64", "").strip()
 BACKEND_URL = os.getenv(
     "BACKEND_URL", "https://assethawk.jiqgoodman.my/api/meshtastic/gps"
 ).strip()
-INGEST_API_KEY = os.getenv("INGEST_API_KEY", "").strip()
+INGEST_API_KEY = (
+    os.getenv("INGEST_API_KEY") or os.getenv("MESHTASTIC_INGEST_API_KEY") or ""
+).strip()
 ALLOW_ZERO_COORDS = os.getenv("ALLOW_ZERO_COORDS", "false").lower() in (
     "1",
     "true",
