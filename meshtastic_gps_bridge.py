@@ -48,9 +48,7 @@ BACKEND_URL = os.getenv(
     "BACKEND_URL", "https://assethawk.jiqgoodman.my/api/meshtastic/gps"
 ).strip()
 INGEST_API_KEY = (
-    os.getenv("MESHTASTIC_INGEST_API_KEY")
-    or os.getenv("INGEST_API_KEY")
-    or ""
+    os.getenv("INGEST_API_KEY") or os.getenv("MESHTASTIC_INGEST_API_KEY") or ""
 ).strip()
 ALLOW_ZERO_COORDS = os.getenv("ALLOW_ZERO_COORDS", "false").lower() in (
     "1",
@@ -84,6 +82,7 @@ def format_node_hex(node_num: int) -> str:
 def decrypt_mesh_packet(
     pkt: mesh_pb2.MeshPacket, psk_bytes: bytes
 ) -> mesh_pb2.Data | None:
+    # Already decoded in plaintext
     if pkt.HasField("decoded"):
         return pkt.decoded
 
@@ -108,6 +107,7 @@ def decrypt_mesh_packet(
 
 
 def extract_position_fields(pos: mesh_pb2.Position) -> dict[str, Any] | None:
+    # Protobuf 7+ safe scalar reads (never call HasField on non-optional proto3 scalars)
     lat_i = getattr(pos, "latitude_i", 0)
     lon_i = getattr(pos, "longitude_i", 0)
 
@@ -223,6 +223,9 @@ def on_message(
     except (DecodeError, InvalidTag) as exc:
         print(f"[SKIP-CORRUPT] Topic {msg.topic}: {exc}")
     except Exception as exc:
+        if "Wire format was corrupt" in str(exc):
+            print(f"[SKIP-CORRUPT] Topic {msg.topic}: {exc}")
+            return
         print(f"[ERROR] Topic {msg.topic}: {exc}")
 
 
