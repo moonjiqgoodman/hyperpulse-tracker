@@ -670,6 +670,16 @@ export default function AssetMap({
     );
   };
 
+  const isMeshtasticDevice = (terminalId: string, log?: any): boolean => {
+    const reg = getRegisteredMeta(terminalId);
+    const transport = String(reg?.transport_type ?? log?.transport_type ?? '')
+      .trim()
+      .toLowerCase();
+    if (transport === 'meshtastic') return true;
+    if (transport === 'satellite') return false;
+    return String(terminalId).trim().startsWith('!');
+  };
+
   const isRepeaterDevice = (terminalId: string, log?: any): boolean => {
     const role = getDeviceRole(terminalId, log);
     return Boolean(role && INFRASTRUCTURE_ROLES.has(role));
@@ -1041,15 +1051,24 @@ export default function AssetMap({
       .sort((a: any, b: any) => getGpsSortTime(a) - getGpsSortTime(b));
   }, [devices, targetTerminal]);
 
+  const isActiveDeviceMeshtastic = useMemo(() => {
+    if (!targetTerminal) return false;
+    const latestNodeLog =
+      allTerminalLogs.length > 0 ? allTerminalLogs[allTerminalLogs.length - 1] : undefined;
+    return isMeshtasticDevice(targetTerminal, latestNodeLog);
+  }, [targetTerminal, allTerminalLogs, registeredDevices]);
+
   const activeNodeChannel = useMemo(() => {
-    if (!targetTerminal) return null;
+    if (!targetTerminal || !isActiveDeviceMeshtastic) return null;
     const latestNodeLog =
       allTerminalLogs.length > 0 ? allTerminalLogs[allTerminalLogs.length - 1] : undefined;
     return getDeviceChannel(targetTerminal, latestNodeLog);
-  }, [targetTerminal, allTerminalLogs, registeredDevices]);
+  }, [targetTerminal, isActiveDeviceMeshtastic, allTerminalLogs, registeredDevices]);
 
-  // Latest payload for each repeater/router matching the active node's channel
+  // Latest payload for each repeater/router matching the active Meshtastic node's channel
   const matchingRepeaters = useMemo(() => {
+    if (!isActiveDeviceMeshtastic || !activeNodeChannel) return [];
+
     const latestByRepeater = new Map<string, any>();
 
     devices.forEach((item: any) => {
@@ -1078,12 +1097,8 @@ export default function AssetMap({
           log,
         };
       })
-      .filter((rep) => {
-        // Match repeaters on the same channel; if channel isn't set on either side, still show as fallback
-        if (!activeNodeChannel || !rep.channel) return true;
-        return rep.channel === activeNodeChannel;
-      });
-  }, [devices, targetTerminal, activeNodeChannel, registeredDevices]);
+      .filter((rep) => Boolean(rep.channel) && rep.channel === activeNodeChannel);
+  }, [devices, targetTerminal, isActiveDeviceMeshtastic, activeNodeChannel, registeredDevices]);
 
   // Render matching repeater markers (latest payload) on map
   useEffect(() => {
@@ -1093,7 +1108,7 @@ export default function AssetMap({
 
     import('leaflet').then((L) => {
       repeaterGroup.clearLayers();
-      if (!showRepeaters || matchingRepeaters.length === 0) return;
+      if (!isActiveDeviceMeshtastic || !showRepeaters || matchingRepeaters.length === 0) return;
 
       matchingRepeaters.forEach((rep) => {
         const { log } = rep;
@@ -1196,7 +1211,7 @@ export default function AssetMap({
         repeaterGroup.addLayer(marker);
       });
     });
-  }, [isClient, showRepeaters, matchingRepeaters]);
+  }, [isClient, isActiveDeviceMeshtastic, showRepeaters, matchingRepeaters]);
 
   const otherDeviceGroups = useMemo(() => {
     const startMs = startDateTime ? getNormalizedDate(startDateTime).getTime() : null;
@@ -2059,7 +2074,7 @@ export default function AssetMap({
         ctx.restore();
       }
 
-      if (showRepeaters && matchingRepeaters.length > 0) {
+      if (isActiveDeviceMeshtastic && showRepeaters && matchingRepeaters.length > 0) {
         matchingRepeaters.forEach((rep) => {
           const pt = map.latLngToContainerPoint([
             parseFloat(rep.log.latitude),
@@ -3008,25 +3023,27 @@ export default function AssetMap({
         </div>
 
         <div className="absolute bottom-4 left-4 z-[20] flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setShowRepeaters((prev) => !prev)}
-            disabled={matchingRepeaters.length === 0}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-lg shadow-lg border text-xs font-medium transition-all backdrop-blur cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
-              showRepeaters
-                ? 'bg-amber-500/95 hover:bg-amber-500 text-slate-950 font-semibold border-amber-300/60'
-                : 'bg-slate-900/90 hover:bg-slate-900 text-white border-white/20'
-            }`}
-            title="Show or hide matching repeaters/routers on the map"
-          >
-            <FontAwesomeIcon
-              icon={faTowerBroadcast}
-              className={`h-3.5 w-3.5 ${showRepeaters ? 'text-slate-950' : 'text-amber-400'}`}
-            />
-            <span>
-              Repeaters ({matchingRepeaters.length})
-            </span>
-          </button>
+          {isActiveDeviceMeshtastic && (
+            <button
+              type="button"
+              onClick={() => setShowRepeaters((prev) => !prev)}
+              disabled={matchingRepeaters.length === 0}
+              className={`flex items-center gap-2 px-3.5 py-2 rounded-lg shadow-lg border text-xs font-medium transition-all backdrop-blur cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                showRepeaters
+                  ? 'bg-amber-500/95 hover:bg-amber-500 text-slate-950 font-semibold border-amber-300/60'
+                  : 'bg-slate-900/90 hover:bg-slate-900 text-white border-white/20'
+              }`}
+              title="Show or hide matching repeaters/routers on the map"
+            >
+              <FontAwesomeIcon
+                icon={faTowerBroadcast}
+                className={`h-3.5 w-3.5 ${showRepeaters ? 'text-slate-950' : 'text-amber-400'}`}
+              />
+              <span>
+                Repeaters ({matchingRepeaters.length})
+              </span>
+            </button>
+          )}
 
           <button
             type="button"
