@@ -974,6 +974,9 @@ export default function AssetMap({
         scrollWheelZoom: true,
       });
 
+      const repeaterPane = map.createPane('repeaterPane');
+      repeaterPane.style.zIndex = '650';
+
       const markManualInteraction = () => {
         userInteractedRef.current = true;
         hasFittedBoundsRef.current = true;
@@ -1086,21 +1089,80 @@ export default function AssetMap({
       }
     });
 
-    return Array.from(latestByRepeater.entries())
+    // Collect latest coordinates of non-repeater nodes on the same channel to compute max radius
+    const latestByNode = new Map<string, { terminalId: string; name: string; lat: number; lng: number }>();
+
+    devices.forEach((item: any) => {
+      const tid = String(item?.terminal_id || '').trim();
+      if (!tid || isRepeaterDevice(tid, item)) return;
+      const ch = getDeviceChannel(tid, item);
+      if (ch !== activeNodeChannel) return;
+
+      const lat = parseFloat(item.latitude);
+      const lng = parseFloat(item.longitude);
+      if (isNaN(lat) || isNaN(lng)) return;
+
+      const prev = latestByNode.get(tid);
+      const existingLog = prev
+        ? devices.find((d: any) => String(d.terminal_id).trim() === tid && getGpsSortTime(d) === getGpsSortTime(prev))
+        : null;
+      if (!existingLog || getGpsSortTime(item) >= getGpsSortTime(existingLog)) {
+        latestByNode.set(tid, {
+          terminalId: tid,
+          name: getDeviceName(tid),
+          lat,
+          lng,
+        });
+      }
+    });
+
+    const channelNodes = Array.from(latestByNode.values());
+
+    const list = Array.from(latestByRepeater.entries())
       .map(([terminalId, log]) => {
         const channel = getDeviceChannel(terminalId, log);
+        const rLat = parseFloat(log.latitude);
+        const rLng = parseFloat(log.longitude);
+
+        let maxRangeKm = 0;
+        let farthestNode: { terminalId: string; name: string } | null = null;
+
+        channelNodes.forEach((node) => {
+          const dist = calculateDistanceKm(rLat, rLng, node.lat, node.lng);
+          if (dist > maxRangeKm) {
+            maxRangeKm = dist;
+            farthestNode = { terminalId: node.terminalId, name: node.name };
+          }
+        });
+
         return {
           terminalId,
           deviceName: getDeviceName(terminalId),
           role: getDeviceRole(terminalId, log) || 'REPEATER',
           channel,
           log,
+          lastSeenMs: getGpsSortTime(log),
+          maxRangeKm,
+          farthestNode,
         };
       })
-      .filter((rep) => Boolean(rep.channel) && rep.channel === activeNodeChannel);
+      .filter((rep) => Boolean(rep.channel) && rep.channel === activeNodeChannel)
+      .sort((a, b) => a.lastSeenMs - b.lastSeenMs);
+
+    const maxSeenMs = list.length > 0 ? list[list.length - 1].lastSeenMs : 0;
+
+    return list.map((rep) => ({
+      ...rep,
+      isLastSeen: list.length > 0 && rep.lastSeenMs === maxSeenMs,
+    }));
   }, [devices, targetTerminal, isActiveDeviceMeshtastic, activeNodeChannel, registeredDevices]);
 
-  // Render matching repeater markers (latest payload) on map
+  const lastSeenRepeater = useMemo(() => {
+    if (matchingRepeaters.length === 0) return null;
+    return matchingRepeaters[matchingRepeaters.length - 1];
+  }, [matchingRepeaters]);
+
+  // Render matching repeater markers & max-range radius circles on top of all layers
   useEffect(() => {
     if (!isClient) return;
     const repeaterGroup = repeaterLayerGroupRef.current;
@@ -1111,7 +1173,7 @@ export default function AssetMap({
       if (!isActiveDeviceMeshtastic || !showRepeaters || matchingRepeaters.length === 0) return;
 
       matchingRepeaters.forEach((rep) => {
-        const { log } = rep;
+        const { log, isLastSeen, maxRangeKm, farthestNode } = rep;
         const lat = parseFloat(log.latitude);
         const lng = parseFloat(log.longitude);
         const gpsTime = formatGpsTimeToMalaysia12Hour(log);
@@ -1121,54 +1183,104 @@ export default function AssetMap({
         const latLngStr = `${lat.toFixed(6)}, ${lng.toFixed(6)}`;
         const googleMapsUrl = `https://www.google.com/maps?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
 
+        if (maxRangeKm > 0) {
+          const radiusCircle = L.circle([lat, lng], {
+            pane: 'repeaterPane',
+            radius: maxRangeKm * 1000,
+            color: isLastSeen ? '#f59e0b' : '#d97706',
+            weight: isLastSeen ? 2.5 : 1.5,
+            opacity: isLastSeen ? 0.9 : 0.55,
+            dashArray: isLastSeen ? undefined : '6, 6',
+            fillColor: '#f59e0b',
+            fillOpacity: isLastSeen ? 0.12 : 0.05,
+            interactive: false,
+          }).bindTooltip(
+            `Max range: ${formatKm(maxRangeKm)}${
+              farthestNode ? ` to ${(farthestNode as any).name}` : ''
+            }`,
+            { sticky: true }
+          );
+          repeaterGroup.addLayer(radiusCircle);
+        }
+
         const icon = L.divIcon({
           className: 'repeater-node-badge',
           html: `
-            <div style="
-              background: linear-gradient(135deg, #f59e0b, #d97706);
-              color: #0f172a;
-              width: 30px;
-              height: 30px;
-              border-radius: 6px;
-              transform: rotate(45deg);
-              display: flex;
-              align-items: center;
-              justify-content: center;
-              box-shadow: 0 3px 10px rgba(245, 158, 11, 0.5);
-              border: 2px solid #ffffff;
-              cursor: pointer;
-            ">
-              <span style="transform: rotate(-45deg); font-weight: 900; font-size: 11px; font-family: monospace;">R</span>
+            <div style="position: relative; width: 34px; height: 34px; display: flex; align-items: center; justify-content: center;">
+              ${
+                isLastSeen
+                  ? `<span style="
+                      position: absolute;
+                      inset: -6px;
+                      border-radius: 9999px;
+                      border: 2.5px solid #fbbf24;
+                      background: rgba(245, 158, 11, 0.25);
+                      animation: pulse 2s infinite;
+                      pointer-events: none;
+                    "></span>`
+                  : ''
+              }
+              <div style="
+                background: linear-gradient(135deg, ${isLastSeen ? '#fbbf24, #f59e0b' : '#f59e0b, #d97706'});
+                color: #0f172a;
+                width: 30px;
+                height: 30px;
+                border-radius: 6px;
+                transform: rotate(45deg);
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                box-shadow: 0 4px 12px rgba(245, 158, 11, 0.65);
+                border: 2px solid #ffffff;
+                cursor: pointer;
+                position: relative;
+                z-index: 2;
+              ">
+                <span style="transform: rotate(-45deg); font-weight: 900; font-size: 11px; font-family: monospace;">
+                  ${isLastSeen ? 'R★' : 'R'}
+                </span>
+              </div>
             </div>
           `,
-          iconSize: [30, 30],
-          iconAnchor: [15, 15],
+          iconSize: [34, 34],
+          iconAnchor: [17, 17],
         });
 
         const tooltipHtml = `
           <div style="font-size: 11px; line-height: 1.4;">
             <div style="font-weight: 700; color: #d97706;">
-              ${rep.deviceName} (${rep.role})
+              ${rep.deviceName} (${rep.role}) ${isLastSeen ? '· LAST SEEN' : ''}
             </div>
             <div style="font-family: monospace; color: #6b7280;">${rep.terminalId}${rep.channel ? ` · #${rep.channel}` : ''}</div>
             <div>Last seen: ${timeAgo} · Battery: ${batteryInfo.text}</div>
+            <div style="color: #b45309; font-weight: 700;">
+              Max Radius: ${formatKm(maxRangeKm)}${
+                farthestNode ? ` → ${(farthestNode as any).name}` : ''
+              }
+            </div>
           </div>
         `;
 
         const popupHtml = `
-          <div style="font-size: 12px; min-width: 245px;">
+          <div style="font-size: 12px; min-width: 255px;">
             <div style="font-weight: 700; font-size: 13px; margin-bottom: 5px; border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; color: #d97706;">
-              ${rep.deviceName} — ${rep.role} (Latest Payload)
+              ${rep.deviceName} — ${rep.role} ${isLastSeen ? '(Last Seen)' : '(Latest Payload)'}
             </div>
             <table style="width: 100%; border-collapse: collapse;">
               <tbody>
                 <tr>
-                  <td style="padding: 2px 0; color: #6b7280; width: 38%;">Terminal ID:</td>
+                  <td style="padding: 2px 0; color: #6b7280; width: 40%;">Terminal ID:</td>
                   <td style="padding: 2px 0; font-family: monospace; font-weight: 600;">${rep.terminalId}</td>
                 </tr>
                 <tr>
                   <td style="padding: 2px 0; color: #6b7280;">Channel:</td>
                   <td style="padding: 2px 0; font-family: monospace; font-weight: 600;">${rep.channel || 'Default / Unspecified'}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 2px 0; color: #6b7280;">Max Radius:</td>
+                  <td style="padding: 2px 0; font-family: monospace; font-weight: 700; color: #d97706;">
+                    ${formatKm(maxRangeKm)}${farthestNode ? ` (${(farthestNode as any).name})` : ''}
+                  </td>
                 </tr>
                 <tr>
                   <td style="padding: 2px 0; color: #6b7280;">Battery:</td>
@@ -1200,11 +1312,15 @@ export default function AssetMap({
           </div>
         `;
 
-        const marker = L.marker([lat, lng], { icon })
+        const marker = L.marker([lat, lng], {
+          icon,
+          pane: 'repeaterPane',
+          zIndexOffset: isLastSeen ? 2000 : 1000,
+        })
           .bindTooltip(tooltipHtml, {
             direction: 'top',
-            offset: [0, -14],
-            opacity: 0.96,
+            offset: [0, -16],
+            opacity: 0.98,
           })
           .bindPopup(popupHtml);
 
@@ -2074,30 +2190,6 @@ export default function AssetMap({
         ctx.restore();
       }
 
-      if (isActiveDeviceMeshtastic && showRepeaters && matchingRepeaters.length > 0) {
-        matchingRepeaters.forEach((rep) => {
-          const pt = map.latLngToContainerPoint([
-            parseFloat(rep.log.latitude),
-            parseFloat(rep.log.longitude),
-          ]);
-          ctx.save();
-          ctx.translate(pt.x, pt.y);
-          ctx.rotate(Math.PI / 4);
-          ctx.fillStyle = '#f59e0b';
-          ctx.fillRect(-11, -11, 22, 22);
-          ctx.lineWidth = 2;
-          ctx.strokeStyle = '#ffffff';
-          ctx.strokeRect(-11, -11, 22, 22);
-          ctx.restore();
-
-          ctx.fillStyle = '#0f172a';
-          ctx.font = 'bold 11px monospace';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText('R', pt.x, pt.y);
-        });
-      }
-
       if (showOtherDevices && activeOtherDeviceGroups.length > 0) {
         activeOtherDeviceGroups.forEach((group) => {
           const pts = group.logs.map((log: any) =>
@@ -2186,6 +2278,46 @@ export default function AssetMap({
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText(String(idx + 1), p.x, p.y);
+        });
+      }
+
+      if (isActiveDeviceMeshtastic && showRepeaters && matchingRepeaters.length > 0) {
+        matchingRepeaters.forEach((rep) => {
+          const rLat = parseFloat(rep.log.latitude);
+          const rLng = parseFloat(rep.log.longitude);
+          const pt = map.latLngToContainerPoint([rLat, rLng]);
+
+          if (rep.maxRangeKm > 0) {
+            const edgeLatLng = L.latLng(rLat, rLng).toBounds(rep.maxRangeKm * 2000).getNorthEast();
+            const edgePt = map.latLngToContainerPoint(edgeLatLng);
+            const pxRadius = Math.hypot(edgePt.x - pt.x, edgePt.y - pt.y);
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, pxRadius, 0, Math.PI * 2);
+            ctx.strokeStyle = rep.isLastSeen ? '#f59e0b' : '#d97706';
+            ctx.lineWidth = rep.isLastSeen ? 2.5 : 1.5;
+            ctx.setLineDash(rep.isLastSeen ? [] : [6, 6]);
+            ctx.fillStyle = rep.isLastSeen ? 'rgba(245, 158, 11, 0.12)' : 'rgba(245, 158, 11, 0.05)';
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          ctx.save();
+          ctx.translate(pt.x, pt.y);
+          ctx.rotate(Math.PI / 4);
+          ctx.fillStyle = '#f59e0b';
+          ctx.fillRect(-11, -11, 22, 22);
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = '#ffffff';
+          ctx.strokeRect(-11, -11, 22, 22);
+          ctx.restore();
+
+          ctx.fillStyle = '#0f172a';
+          ctx.font = 'bold 10px monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(rep.isLastSeen ? 'R★' : 'R', pt.x, pt.y);
         });
       }
 
@@ -2486,6 +2618,16 @@ export default function AssetMap({
         :global(.waypoint-draggable-cursor:active) {
           cursor: grabbing !important;
         }
+        @keyframes pulse {
+          0%, 100% {
+            transform: scale(0.95);
+            opacity: 0.9;
+          }
+          50% {
+            transform: scale(1.25);
+            opacity: 0.25;
+          }
+        }
       `}</style>
 
       {/* Waypoint Bar Box */}
@@ -2496,6 +2638,11 @@ export default function AssetMap({
             {activeNodeChannel && (
               <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30">
                 CH: {activeNodeChannel}
+              </span>
+            )}
+            {lastSeenRepeater && (
+              <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-400/40">
+                Last Repeater: {lastSeenRepeater.deviceName} ({formatKm(lastSeenRepeater.maxRangeKm)} max)
               </span>
             )}
             {activePolygon && (
@@ -3041,6 +3188,7 @@ export default function AssetMap({
               />
               <span>
                 Repeaters ({matchingRepeaters.length})
+                {lastSeenRepeater ? ` · Max ${formatKm(lastSeenRepeater.maxRangeKm)}` : ''}
               </span>
             </button>
           )}
