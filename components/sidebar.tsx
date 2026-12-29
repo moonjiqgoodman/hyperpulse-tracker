@@ -17,9 +17,13 @@ import {
   faServer,
 } from '@fortawesome/free-solid-svg-icons';
 
+type TransportType = 'satellite' | 'meshtastic';
+
 interface DeviceLog {
   terminal_id: string;
   device_name?: string;
+  transport_type?: TransportType | null;
+  mesh_role?: string | null;
   latitude: number;
   longitude: number;
   elevation?: number;
@@ -27,6 +31,12 @@ interface DeviceLog {
   address: string;
   recorded_at: any;
   timestamp_my?: string;
+}
+
+interface DeviceMeta {
+  device_name: string;
+  transport_type: TransportType;
+  mesh_role: string | null;
 }
 
 interface SidebarProps {
@@ -45,6 +55,10 @@ interface GapPoint {
 }
 
 type GapMetricMode = 'TIME' | 'KM';
+type StatusFilter = 'ALL' | 'ONLINE' | 'OFFLINE';
+type TransportFilter = 'ALL' | 'SATELLITE' | 'MESHTASTIC';
+
+const INFRASTRUCTURE_ROLES = new Set(['REPEATER', 'ROUTER', 'ROUTER_CLIENT']);
 
 function calculateDistanceKm(
   lat1: number,
@@ -84,6 +98,12 @@ function formatFullKm(km: number): string {
   return `${safeKm.toFixed(2)} km`;
 }
 
+function normalizeRole(role?: string | null): string | null {
+  if (!role) return null;
+  const cleaned = String(role).trim().toUpperCase();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 export default function Sidebar({
   devices,
   selectedDevice,
@@ -91,23 +111,36 @@ export default function Sidebar({
   isOpen,
   onCloseMobile,
 }: SidebarProps) {
-  const [filter, setFilter] = useState<'ALL' | 'ONLINE' | 'OFFLINE'>('ALL');
+  const [filter, setFilter] = useState<StatusFilter>('ALL');
+  const [transportFilter, setTransportFilter] = useState<TransportFilter>('ALL');
   const [gapMode, setGapMode] = useState<GapMetricMode>('TIME');
-  const [deviceNames, setDeviceNames] = useState<Record<string, string>>({});
+  const [deviceMetaMap, setDeviceMetaMap] = useState<Record<string, DeviceMeta>>({});
   const [, setTick] = useState(0);
   const pathname = usePathname();
 
   useEffect(() => {
     async function fetchDeviceRegistry() {
       try {
-        const res = await fetch('/api/devices');
+        const res = await fetch('/api/devices', { cache: 'no-store' });
         if (res.ok) {
           const data = await res.json();
-          const map: Record<string, string> = {};
+          const map: Record<string, DeviceMeta> = {};
           (data.registered || []).forEach((d: any) => {
-            map[d.terminal_id] = d.device_name;
+            const termId = String(d.terminal_id).trim();
+            const inferredTransport: TransportType =
+              d.transport_type === 'meshtastic' || termId.startsWith('!')
+                ? 'meshtastic'
+                : 'satellite';
+            map[termId] = {
+              device_name: d.device_name,
+              transport_type: inferredTransport,
+              mesh_role:
+                inferredTransport === 'meshtastic'
+                  ? normalizeRole(d.mesh_role)
+                  : null,
+            };
           });
-          setDeviceNames(map);
+          setDeviceMetaMap(map);
         }
       } catch (err) {
         console.error('Failed to load device registry', err);
@@ -122,6 +155,35 @@ export default function Sidebar({
     const timer = setInterval(() => setTick((t) => t + 1), 60000);
     return () => clearInterval(timer);
   }, []);
+
+  const getDeviceMeta = (log: DeviceLog): DeviceMeta => {
+    const key = String(log.terminal_id).trim();
+    const fromRegistry = deviceMetaMap[key];
+    if (fromRegistry) return fromRegistry;
+
+    const inferredTransport: TransportType =
+      log.transport_type === 'meshtastic' || key.startsWith('!')
+        ? 'meshtastic'
+        : 'satellite';
+
+    return {
+      device_name: log.device_name || key,
+      transport_type: inferredTransport,
+      mesh_role:
+        inferredTransport === 'meshtastic'
+          ? normalizeRole(log.mesh_role)
+          : null,
+    };
+  };
+
+  const isSidebarNode = (log: DeviceLog): boolean => {
+    const meta = getDeviceMeta(log);
+    if (meta.transport_type !== 'meshtastic') return true;
+    if (meta.mesh_role && INFRASTRUCTURE_ROLES.has(meta.mesh_role)) {
+      return false;
+    }
+    return true;
+  };
 
   const getNormalizedDate = (dateString: any) => {
     if (!dateString) return new Date(0);
@@ -236,10 +298,6 @@ export default function Sidebar({
     return `${days % 1 === 0 ? days.toFixed(0) : days.toFixed(1)}d`;
   };
 
-  /**
-   * Builds point chart data for the latest up to 7 logs (up to 6 intervals),
-   * supporting either time gap or distance gap (km) between consecutive logs.
-   */
   const getRecentGapPoints = (
     terminalId: string,
     mode: GapMetricMode
@@ -256,7 +314,6 @@ export default function Sidebar({
 
     if (sortedLogs.length < 2) return null;
 
-    // Take latest 7 payloads -> produces up to 6 gap points (latest 6 intervals)
     const recentSlice = sortedLogs.slice(-7);
     const points: GapPoint[] = [];
 
@@ -463,7 +520,7 @@ export default function Sidebar({
     );
   };
 
-  // Pick the latest telemetry entry per terminal_id (not the first row in table order)
+  // Pick latest telemetry per terminal_id, then exclude repeaters/routers (kept on map)
   const latestDevicesMap = new Map<string, DeviceLog>();
   devices.forEach((d) => {
     const key = String(d.terminal_id).trim();
@@ -472,9 +529,18 @@ export default function Sidebar({
       latestDevicesMap.set(key, d);
     }
   });
-  const deviceList = Array.from(latestDevicesMap.values());
 
-  const filteredDevices = deviceList.filter((device) => {
+  const nodeList = Array.from(latestDevicesMap.values()).filter(isSidebarNode);
+
+  const filteredDevices = nodeList.filter((device) => {
+    const meta = getDeviceMeta(device);
+    if (transportFilter === 'SATELLITE' && meta.transport_type !== 'satellite') {
+      return false;
+    }
+    if (transportFilter === 'MESHTASTIC' && meta.transport_type !== 'meshtastic') {
+      return false;
+    }
+
     const online = isOnline(device);
     if (filter === 'ONLINE') return online;
     if (filter === 'OFFLINE') return !online;
@@ -497,7 +563,7 @@ export default function Sidebar({
         ${isOpen ? 'translate-x-0' : '-translate-x-full'}
       `}
       >
-        <div className="p-4 border-b border-border flex flex-col gap-3">
+        <div className="p-4 border-b border-border flex flex-col gap-2.5">
           <div className="flex flex-col items-center justify-center text-center gap-1.5 relative">
             <span className="absolute right-0 top-0 text-[9px] font-mono px-1.5 py-0.5 rounded bg-muted text-muted-foreground border border-border">
               v1.2
@@ -529,18 +595,35 @@ export default function Sidebar({
             </span>
           </div>
 
-          <div className="relative">
-            <select
-              value={filter}
-              onChange={(e) => setFilter(e.target.value as any)}
-              className="w-full bg-background text-xs font-medium text-foreground px-3 py-1.5 rounded-md border border-input appearance-none focus:outline-none focus:ring-1 focus:ring-ring cursor-pointer transition-colors pr-8 shadow-xs"
-            >
-              <option value="ALL">All Devices ({deviceList.length})</option>
-              <option value="ONLINE">Online Only</option>
-              <option value="OFFLINE">Offline Only</option>
-            </select>
-            <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-muted-foreground text-[9px]">
-              ▼
+          <div className="grid grid-cols-2 gap-1.5">
+            <div className="relative">
+              <select
+                value={filter}
+                onChange={(e) => setFilter(e.target.value as StatusFilter)}
+                className="w-full bg-background text-[11px] font-medium text-foreground px-2.5 py-1.5 rounded-md border border-input appearance-none focus:outline-none focus:ring-1 focus:ring-ring cursor-pointer transition-colors pr-6 shadow-xs"
+              >
+                <option value="ALL">All ({nodeList.length})</option>
+                <option value="ONLINE">Online</option>
+                <option value="OFFLINE">Offline</option>
+              </select>
+              <div className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground text-[8px]">
+                ▼
+              </div>
+            </div>
+
+            <div className="relative">
+              <select
+                value={transportFilter}
+                onChange={(e) => setTransportFilter(e.target.value as TransportFilter)}
+                className="w-full bg-background text-[11px] font-medium text-foreground px-2.5 py-1.5 rounded-md border border-input appearance-none focus:outline-none focus:ring-1 focus:ring-ring cursor-pointer transition-colors pr-6 shadow-xs"
+              >
+                <option value="ALL">All Links</option>
+                <option value="SATELLITE">Satellite</option>
+                <option value="MESHTASTIC">Meshtastic</option>
+              </select>
+              <div className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground text-[8px]">
+                ▼
+              </div>
             </div>
           </div>
         </div>
@@ -548,7 +631,7 @@ export default function Sidebar({
         <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5 scrollbar-thin">
           {filteredDevices.length === 0 ? (
             <div className="text-center text-muted-foreground text-xs py-10">
-              No devices found
+              No nodes found
             </div>
           ) : (
             filteredDevices.map((device) => {
@@ -556,7 +639,9 @@ export default function Sidebar({
               const isSelected = selectedDevice === device.terminal_id;
               const timeAgoText = getTimeAgo(device);
               const malaysiaTimeText = formatServerTimeToMalaysia(device);
-              const friendlyName = deviceNames[device.terminal_id];
+              const meta = getDeviceMeta(device);
+              const friendlyName =
+                deviceMetaMap[device.terminal_id]?.device_name || device.device_name;
               const frequencyText = getDeviceFrequencyInfo(device.terminal_id);
 
               const elevationVal =
@@ -589,9 +674,9 @@ export default function Sidebar({
                       : 'bg-transparent border-transparent hover:bg-muted/50 text-muted-foreground hover:text-foreground'
                   }`}
                 >
-                  <div className="flex items-center justify-between mb-1">
-                    <div className="flex flex-col truncate max-w-[140px]">
-                      {friendlyName ? (
+                  <div className="flex items-center justify-between mb-1 gap-1.5">
+                    <div className="flex flex-col truncate min-w-0 flex-1">
+                      {friendlyName && friendlyName !== device.terminal_id ? (
                         <>
                           <span className="text-xs font-bold text-foreground truncate">
                             {friendlyName}
@@ -616,6 +701,23 @@ export default function Sidebar({
                         {timeAgoText}
                       </span>
                     </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 mb-1">
+                    <span
+                      className={`text-[9px] font-mono px-1.5 py-0.2 rounded border ${
+                        meta.transport_type === 'meshtastic'
+                          ? 'bg-sky-500/10 text-sky-400 border-sky-500/20'
+                          : 'bg-muted text-muted-foreground border-border'
+                      }`}
+                    >
+                      {meta.transport_type === 'meshtastic' ? 'MESH' : 'SAT'}
+                    </span>
+                    {meta.transport_type === 'meshtastic' && meta.mesh_role && (
+                      <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                        {meta.mesh_role}
+                      </span>
+                    )}
                   </div>
 
                   <p className="text-[11px] truncate opacity-80 mb-1.5">

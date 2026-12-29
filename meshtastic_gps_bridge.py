@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import struct
 import time
@@ -10,9 +11,7 @@ from typing import Any
 
 import paho.mqtt.client as mqtt
 import requests
-from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from google.protobuf.message import DecodeError
 from meshtastic.protobuf import mesh_pb2, mqtt_pb2, portnums_pb2
 
 
@@ -35,15 +34,13 @@ def _load_dotenv_if_present() -> None:
 _load_dotenv_if_present()
 
 # --- Configuration via Environment Variables ---
-MQTT_BROKER = os.getenv("MQTT_BROKER", "broker.emqx.io").strip()
+MQTT_BROKER = os.getenv("MQTT_BROKER", "broker.emqx.io")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
-MQTT_USERNAME = os.getenv("MQTT_USERNAME", "").strip()
-MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "").strip()
-MQTT_TOPIC = os.getenv("MQTT_TOPIC", "msh/haziq_rak/#").strip()
+MQTT_USERNAME = os.getenv("MQTT_USERNAME", "")
+MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "")
+MQTT_TOPIC = os.getenv("MQTT_TOPIC", "msh/haziq_rak/#")
 
 HUTAN_PSK_B64 = os.getenv("HUTAN_PSK_B64", "").strip()
-HUTAN433_PSK_B64 = os.getenv("HUTAN433_PSK_B64", "").strip()
-
 BACKEND_URL = os.getenv(
     "BACKEND_URL", "https://assethawk.jiqgoodman.my/api/meshtastic/gps"
 ).strip()
@@ -57,9 +54,9 @@ ALLOW_ZERO_COORDS = os.getenv("ALLOW_ZERO_COORDS", "false").lower() in (
 )
 
 
-def load_psk_bytes(psk_b64: str, env_name: str = "HUTAN_PSK_B64") -> bytes:
+def load_psk_bytes(psk_b64: str) -> bytes:
     if not psk_b64:
-        raise ValueError(f"{env_name} environment variable is required.")
+        raise ValueError("HUTAN_PSK_B64 environment variable is required.")
     raw = base64.b64decode(psk_b64)
     if len(raw) == 1:
         # Meshtastic shorthand key index (e.g. 1 = default AQ== key)
@@ -70,7 +67,7 @@ def load_psk_bytes(psk_b64: str, env_name: str = "HUTAN_PSK_B64") -> bytes:
         return bytes(default_key)
     if len(raw) not in (16, 32):
         raise ValueError(
-            f"Invalid PSK length ({len(raw)} bytes) for {env_name}. Expected 16 (AES-128) or 32 (AES-256) bytes."
+            f"Invalid PSK length ({len(raw)} bytes). Expected 16 (AES-128) or 32 (AES-256) bytes."
         )
     return raw
 
@@ -145,23 +142,17 @@ def post_to_backend(payload: dict[str, Any]) -> None:
             f"[POST OK] from={payload['from_id']} lat={payload['latitude']} lon={payload['longitude']} alt={payload['altitude']} status={resp.status_code}"
         )
     else:
-        print(f"[POST FAIL] status={resp.status_code} body={resp.text[:300]}")
+        print(
+            f"[POST FAIL] status={resp.status_code} body={resp.text[:300]}"
+        )
 
 
-def on_connect(
-    client: mqtt.Client,
-    userdata: dict[str, Any],
-    flags: Any,
-    reason_code: Any,
-    properties: Any = None,
-) -> None:
+def on_connect(client: mqtt.Client, userdata: dict[str, Any], flags: Any, reason_code: Any, properties: Any = None) -> None:
     print(f"[MQTT] Connected ({reason_code}), subscribing to {MQTT_TOPIC}")
     client.subscribe(MQTT_TOPIC)
 
 
-def on_message(
-    client: mqtt.Client, userdata: dict[str, Any], msg: mqtt.MQTTMessage
-) -> None:
+def on_message(client: mqtt.Client, userdata: dict[str, Any], msg: mqtt.MQTTMessage) -> None:
     try:
         envelope = mqtt_pb2.ServiceEnvelope()
         envelope.ParseFromString(msg.payload)
@@ -170,20 +161,12 @@ def on_message(
             return
 
         pkt = envelope.packet
-        from_node_num = getattr(pkt, "from", 0)
-        from_id = format_node_hex(from_node_num)
-
-        if "/hutan433/" in msg.topic and userdata["psk_433"] is not None:
-            psk = userdata["psk_433"]
-            default_channel = "hutan433"
-        else:
-            psk = userdata["psk"]
-            default_channel = "hutan"
-
-        data_msg = decrypt_mesh_packet(pkt, psk)
+        data_msg = decrypt_mesh_packet(pkt, userdata["psk"])
         if data_msg is None:
             return
 
+        from_node_num = getattr(pkt, "from", 0)
+        from_id = format_node_hex(from_node_num)
         port_name = portnums_pb2.PortNum.Name(data_msg.portnum)
 
         if data_msg.portnum != portnums_pb2.PortNum.POSITION_APP:
@@ -210,7 +193,7 @@ def on_message(
             "from_id": from_id,
             "from_node_num": from_node_num,
             "gateway_id": getattr(envelope, "gateway_id", "") or None,
-            "channel_id": getattr(envelope, "channel_id", "") or default_channel,
+            "channel_id": getattr(envelope, "channel_id", "") or "hutan",
             "mqtt_topic": msg.topic,
             "rx_snr": round(float(rx_snr), 2) if rx_snr else None,
             "rx_rssi": int(rx_rssi) if rx_rssi else None,
@@ -220,27 +203,17 @@ def on_message(
 
         post_to_backend(payload)
 
-    except (DecodeError, InvalidTag) as exc:
-        print(f"[SKIP-CORRUPT] Topic {msg.topic}: {exc}")
     except Exception as exc:
-        if "Wire format was corrupt" in str(exc):
-            print(f"[SKIP-CORRUPT] Topic {msg.topic}: {exc}")
-            return
         print(f"[ERROR] Topic {msg.topic}: {exc}")
 
 
 def main() -> None:
-    psk_bytes = load_psk_bytes(HUTAN_PSK_B64, "HUTAN_PSK_B64")
-    psk_433_bytes = (
-        load_psk_bytes(HUTAN433_PSK_B64, "HUTAN433_PSK_B64")
-        if HUTAN433_PSK_B64
-        else None
-    )
+    psk_bytes = load_psk_bytes(HUTAN_PSK_B64)
 
     client = mqtt.Client(
         callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
         client_id=f"hyperpulse-mesh-bridge-{int(time.time())}",
-        userdata={"psk": psk_bytes, "psk_433": psk_433_bytes},
+        userdata={"psk": psk_bytes},
     )
 
     if MQTT_USERNAME:

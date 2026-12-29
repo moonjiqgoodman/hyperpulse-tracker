@@ -24,6 +24,7 @@ import {
   faRotateLeft,
   faRoute,
   faLayerGroup,
+  faTowerBroadcast,
 } from '@fortawesome/free-solid-svg-icons';
 
 interface AssetMapProps {
@@ -73,6 +74,8 @@ const OTHER_DEVICE_COLORS = [
   '#84cc16',
 ];
 
+const INFRASTRUCTURE_ROLES = new Set(['REPEATER', 'ROUTER', 'ROUTER_CLIENT']);
+
 const REASON_NUMBERS = [0, 1, 2, 3, 4, 5, 6, 7] as const;
 
 const MESSAGE_REASONS: Record<number, string> = {
@@ -86,6 +89,18 @@ const MESSAGE_REASONS: Record<number, string> = {
   7: 'Alert interval elapsed: an ongoing report while the device remains in the alerted state.',
 };
 
+function normalizeRole(role?: string | null): string | null {
+  if (!role) return null;
+  const cleaned = String(role).trim().toUpperCase();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function normalizeChannel(ch?: any): string | null {
+  if (ch === null || ch === undefined) return null;
+  const cleaned = String(ch).trim().toLowerCase();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 function parseJsonSafe(raw: any) {
   if (!raw) return null;
   if (typeof raw === 'string') {
@@ -98,9 +113,6 @@ function parseJsonSafe(raw: any) {
   return raw;
 }
 
-/**
- * Extracts outer polygon ring as [lat, lng][] pairs from GeoJSON FeatureCollection / Feature / Polygon
- */
 function extractPolygonRingLatLng(geojson: any): [number, number][] {
   const parsed = parseJsonSafe(geojson);
   if (!parsed) return [];
@@ -136,18 +148,15 @@ function extractPolygonRingLatLng(geojson: any): [number, number][] {
     .filter(([lat, lng]) => !isNaN(lat) && !isNaN(lng));
 }
 
-/**
- * Ray-casting point-in-polygon check (ring in [lat, lng][])
- */
 function isPointInPolygon(lat: number, lng: number, ring: [number, number][]): boolean {
   if (isNaN(lat) || isNaN(lng) || !ring || ring.length < 3) return true;
 
   let inside = false;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const xi = ring[i][1]; // lng
-    const yi = ring[i][0]; // lat
-    const xj = ring[j][1]; // lng
-    const yj = ring[j][0]; // lat
+    const xi = ring[i][1];
+    const yi = ring[i][0];
+    const xj = ring[j][1];
+    const yj = ring[j][0];
 
     const intersect =
       yi > lat !== yj > lat &&
@@ -157,9 +166,6 @@ function isPointInPolygon(lat: number, lng: number, ring: [number, number][]): b
   return inside;
 }
 
-/**
- * Haversine distance in kilometers between two GPS coordinates
- */
 function calculateDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
   if ([lat1, lon1, lat2, lon2].some((v) => isNaN(v))) return 0;
   const R = 6371;
@@ -339,6 +345,7 @@ export default function AssetMap({
   const mapWrapperRef = useRef<HTMLDivElement | null>(null);
   const layerGroupRef = useRef<any | null>(null);
   const otherDevicesLayerGroupRef = useRef<any | null>(null);
+  const repeaterLayerGroupRef = useRef<any | null>(null);
   const zoneLayerGroupRef = useRef<any | null>(null);
   const markersRef = useRef<{ [key: number]: any }>({});
   const polylineRef = useRef<any | null>(null);
@@ -348,7 +355,6 @@ export default function AssetMap({
   const prevSelectedDeviceRef = useRef(selectedDevice);
   const lastAlarmStateRef = useRef<Record<string, boolean>>({});
 
-  // Horizontal waypoint bar & point chart drag-to-scroll + sync refs
   const waypointBarRef = useRef<HTMLDivElement | null>(null);
   const pointChartScrollRef = useRef<HTMLDivElement | null>(null);
   const syncLockRef = useRef<'waypoint' | 'chart' | null>(null);
@@ -385,17 +391,13 @@ export default function AssetMap({
   const [isExportingExcel, setIsExportingExcel] = useState(false);
   const [activePolygon, setActivePolygon] = useState<ActivePolygonZone | null>(null);
 
-  // Gap point chart metric mode ('TIME' or 'KM')
   const [gapMode, setGapMode] = useState<GapMetricMode>('TIME');
-
-  // Reason filter state (null = All, or 0..7)
   const [selectedReason, setSelectedReason] = useState<number | null>(null);
 
-  // Other device selector state ('ALL' or a specific terminal_id)
   const [showOtherDevices, setShowOtherDevices] = useState(false);
   const [selectedOtherTerminal, setSelectedOtherTerminal] = useState<string>('ALL');
+  const [showRepeaters, setShowRepeaters] = useState(true);
 
-  // Date & Time Range Filter States (YYYY-MM-DDTHH:mm in MYT)
   const [startDateTime, setStartDateTime] = useState<string>('');
   const [endDateTime, setEndDateTime] = useState<string>('');
   const [rangePreset, setRangePreset] = useState<string>('ALL');
@@ -405,7 +407,6 @@ export default function AssetMap({
   const [isDeleting, setIsDeleting] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Playback Animation States
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentPlaybackIndex, setCurrentPlaybackIndex] = useState<number | null>(null);
   const playbackTimerRef = useRef<any>(null);
@@ -415,7 +416,6 @@ export default function AssetMap({
     setIsClient(true);
   }, []);
 
-  // Load active polygon from /api/geojson-layers
   useEffect(() => {
     if (!geojsonApiEndpoint) return;
     let cancelled = false;
@@ -474,7 +474,6 @@ export default function AssetMap({
     return () => clearInterval(timer);
   }, []);
 
-  // Lock body scroll and resize Leaflet cleanly during fullscreen (works on mobile & desktop)
   useEffect(() => {
     if (isFullscreen) {
       const prevOverflow = document.body.style.overflow;
@@ -529,7 +528,6 @@ export default function AssetMap({
     if (popupTimeoutRef.current) clearTimeout(popupTimeoutRef.current);
   }
 
-  // Synchronize horizontal scroll positions between Waypoint Bar and Point Chart
   const syncHorizontalScroll = (source: 'waypoint' | 'chart', scrollLeftVal: number) => {
     const srcEl = source === 'waypoint' ? waypointBarRef.current : pointChartScrollRef.current;
     const dstEl = source === 'waypoint' ? pointChartScrollRef.current : waypointBarRef.current;
@@ -549,7 +547,6 @@ export default function AssetMap({
     });
   };
 
-  // Drag-to-scroll handlers for the horizontal waypoint bar
   const handleWaypointBarMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     const bar = waypointBarRef.current;
@@ -596,7 +593,6 @@ export default function AssetMap({
     syncHorizontalScroll('waypoint', e.currentTarget.scrollLeft);
   };
 
-  // Drag-to-scroll handlers for the point chart (slides Waypoint Bar along with it)
   const handleChartMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     const el = pointChartScrollRef.current;
@@ -651,11 +647,32 @@ export default function AssetMap({
     }, 2000);
   };
 
-  const getDeviceName = (terminalId: string) => {
-    const found = registeredDevices.find(
+  const getRegisteredMeta = (terminalId: string) => {
+    return registeredDevices.find(
       (d) => String(d.terminal_id).trim() === String(terminalId).trim()
     );
-    return found ? found.device_name : terminalId;
+  };
+
+  const getDeviceName = (terminalId: string) => {
+    const found = getRegisteredMeta(terminalId);
+    return found?.device_name || terminalId;
+  };
+
+  const getDeviceRole = (terminalId: string, log?: any): string | null => {
+    const reg = getRegisteredMeta(terminalId);
+    return normalizeRole(reg?.mesh_role ?? log?.mesh_role);
+  };
+
+  const getDeviceChannel = (terminalId: string, log?: any): string | null => {
+    const reg = getRegisteredMeta(terminalId);
+    return normalizeChannel(
+      reg?.channel ?? reg?.mesh_channel ?? reg?.channel_name ?? log?.channel ?? log?.mesh_channel ?? log?.channel_name
+    );
+  };
+
+  const isRepeaterDevice = (terminalId: string, log?: any): boolean => {
+    const role = getDeviceRole(terminalId, log);
+    return Boolean(role && INFRASTRUCTURE_ROLES.has(role));
   };
 
   const getNormalizedDate = (dateInput: any) => {
@@ -739,10 +756,6 @@ export default function AssetMap({
     return !isNaN(recvMs) && recvMs > 0 ? recvMs : 0;
   };
 
-  /**
-   * Time Gap between previous payload (prevLog) and current/latest payload (currLog)
-   * Used for the point chart (same as before).
-   */
   const getPayloadTimeGap = (
     prevLog: any | null | undefined,
     currLog: any | null | undefined
@@ -788,10 +801,6 @@ export default function AssetMap({
     };
   };
 
-  /**
-   * Time Gap between GPS Time and Payload Receive Time for waypoint popup.
-   * Example: GPS 5:00 PM received at 11:00 PM => "6h"
-   */
   const getDeliveryTimeGap = (
     log: any | null | undefined
   ): { text: string; minutes: number | null; daysDecimal: number | null; diffMs: number } => {
@@ -976,10 +985,12 @@ export default function AssetMap({
       }).addTo(map);
 
       const zoneLayerGroup = L.layerGroup().addTo(map);
+      const repeaterLayerGroup = L.layerGroup().addTo(map);
       const otherDevicesLayerGroup = L.layerGroup().addTo(map);
       const layerGroup = L.layerGroup().addTo(map);
 
       zoneLayerGroupRef.current = zoneLayerGroup;
+      repeaterLayerGroupRef.current = repeaterLayerGroup;
       otherDevicesLayerGroupRef.current = otherDevicesLayerGroup;
       layerGroupRef.current = layerGroup;
       mapRef.current = map;
@@ -997,7 +1008,6 @@ export default function AssetMap({
     };
   }, [isClient]);
 
-  // Render Active Polygon boundary on map
   useEffect(() => {
     if (!isClient) return;
     const zoneGroup = zoneLayerGroupRef.current;
@@ -1025,6 +1035,169 @@ export default function AssetMap({
   const targetTerminal =
     selectedDevice || (devices.length > 0 ? devices[0]?.terminal_id : null);
 
+  const allTerminalLogs = useMemo(() => {
+    return devices
+      .filter((item: any) => String(item.terminal_id).trim() === String(targetTerminal).trim())
+      .sort((a: any, b: any) => getGpsSortTime(a) - getGpsSortTime(b));
+  }, [devices, targetTerminal]);
+
+  const activeNodeChannel = useMemo(() => {
+    if (!targetTerminal) return null;
+    const latestNodeLog =
+      allTerminalLogs.length > 0 ? allTerminalLogs[allTerminalLogs.length - 1] : undefined;
+    return getDeviceChannel(targetTerminal, latestNodeLog);
+  }, [targetTerminal, allTerminalLogs, registeredDevices]);
+
+  // Latest payload for each repeater/router matching the active node's channel
+  const matchingRepeaters = useMemo(() => {
+    const latestByRepeater = new Map<string, any>();
+
+    devices.forEach((item: any) => {
+      const tid = String(item?.terminal_id || '').trim();
+      if (!tid || tid === String(targetTerminal || '').trim()) return;
+      if (!isRepeaterDevice(tid, item)) return;
+
+      const lat = parseFloat(item.latitude);
+      const lng = parseFloat(item.longitude);
+      if (isNaN(lat) || isNaN(lng)) return;
+
+      const existing = latestByRepeater.get(tid);
+      if (!existing || getGpsSortTime(item) >= getGpsSortTime(existing)) {
+        latestByRepeater.set(tid, item);
+      }
+    });
+
+    return Array.from(latestByRepeater.entries())
+      .map(([terminalId, log]) => {
+        const channel = getDeviceChannel(terminalId, log);
+        return {
+          terminalId,
+          deviceName: getDeviceName(terminalId),
+          role: getDeviceRole(terminalId, log) || 'REPEATER',
+          channel,
+          log,
+        };
+      })
+      .filter((rep) => {
+        // Match repeaters on the same channel; if channel isn't set on either side, still show as fallback
+        if (!activeNodeChannel || !rep.channel) return true;
+        return rep.channel === activeNodeChannel;
+      });
+  }, [devices, targetTerminal, activeNodeChannel, registeredDevices]);
+
+  // Render matching repeater markers (latest payload) on map
+  useEffect(() => {
+    if (!isClient) return;
+    const repeaterGroup = repeaterLayerGroupRef.current;
+    if (!repeaterGroup) return;
+
+    import('leaflet').then((L) => {
+      repeaterGroup.clearLayers();
+      if (!showRepeaters || matchingRepeaters.length === 0) return;
+
+      matchingRepeaters.forEach((rep) => {
+        const { log } = rep;
+        const lat = parseFloat(log.latitude);
+        const lng = parseFloat(log.longitude);
+        const gpsTime = formatGpsTimeToMalaysia12Hour(log);
+        const receivedTime = formatServerTimeToMalaysia12Hour(log);
+        const timeAgo = getServerTimeAgo(log.timestamp_my);
+        const batteryInfo = getBatteryStats(log.battery_voltage);
+        const latLngStr = `${lat.toFixed(6)}, ${lng.toFixed(6)}`;
+        const googleMapsUrl = `https://www.google.com/maps?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
+
+        const icon = L.divIcon({
+          className: 'repeater-node-badge',
+          html: `
+            <div style="
+              background: linear-gradient(135deg, #f59e0b, #d97706);
+              color: #0f172a;
+              width: 30px;
+              height: 30px;
+              border-radius: 6px;
+              transform: rotate(45deg);
+              display: flex;
+              align-items: center;
+              justify-content: center;
+              box-shadow: 0 3px 10px rgba(245, 158, 11, 0.5);
+              border: 2px solid #ffffff;
+              cursor: pointer;
+            ">
+              <span style="transform: rotate(-45deg); font-weight: 900; font-size: 11px; font-family: monospace;">R</span>
+            </div>
+          `,
+          iconSize: [30, 30],
+          iconAnchor: [15, 15],
+        });
+
+        const tooltipHtml = `
+          <div style="font-size: 11px; line-height: 1.4;">
+            <div style="font-weight: 700; color: #d97706;">
+              ${rep.deviceName} (${rep.role})
+            </div>
+            <div style="font-family: monospace; color: #6b7280;">${rep.terminalId}${rep.channel ? ` · #${rep.channel}` : ''}</div>
+            <div>Last seen: ${timeAgo} · Battery: ${batteryInfo.text}</div>
+          </div>
+        `;
+
+        const popupHtml = `
+          <div style="font-size: 12px; min-width: 245px;">
+            <div style="font-weight: 700; font-size: 13px; margin-bottom: 5px; border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; color: #d97706;">
+              ${rep.deviceName} — ${rep.role} (Latest Payload)
+            </div>
+            <table style="width: 100%; border-collapse: collapse;">
+              <tbody>
+                <tr>
+                  <td style="padding: 2px 0; color: #6b7280; width: 38%;">Terminal ID:</td>
+                  <td style="padding: 2px 0; font-family: monospace; font-weight: 600;">${rep.terminalId}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 2px 0; color: #6b7280;">Channel:</td>
+                  <td style="padding: 2px 0; font-family: monospace; font-weight: 600;">${rep.channel || 'Default / Unspecified'}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 2px 0; color: #6b7280;">Battery:</td>
+                  <td style="padding: 2px 0; font-weight: 600;">${batteryInfo.text}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 2px 0; color: #6b7280;">Coordinates:</td>
+                  <td style="padding: 2px 0; font-family: monospace; font-weight: 600;">${latLngStr}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 2px 0; color: #6b7280; vertical-align: top;">Address:</td>
+                  <td style="padding: 2px 0; font-weight: 600;">${log.address || 'N/A'}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 4px 0 2px 0; color: #6b7280; border-top: 1px solid #e5e7eb;">Received Time:</td>
+                  <td style="padding: 4px 0 2px 0; border-top: 1px solid #e5e7eb; font-family: monospace; font-size: 11px;">${receivedTime}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 2px 0; color: #6b7280;">GPS Time:</td>
+                  <td style="padding: 2px 0; font-family: monospace; font-size: 11px; color: #16a34a; font-weight: 700;">${gpsTime}</td>
+                </tr>
+              </tbody>
+            </table>
+            <div style="margin-top: 6px;">
+              <a href="${googleMapsUrl}" target="_blank" rel="noopener noreferrer" style="padding: 2px 6px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 4px; text-decoration: none; font-size: 10px; color: #b45309;">
+                View on Map
+              </a>
+            </div>
+          </div>
+        `;
+
+        const marker = L.marker([lat, lng], { icon })
+          .bindTooltip(tooltipHtml, {
+            direction: 'top',
+            offset: [0, -14],
+            opacity: 0.96,
+          })
+          .bindPopup(popupHtml);
+
+        repeaterGroup.addLayer(marker);
+      });
+    });
+  }, [isClient, showRepeaters, matchingRepeaters]);
+
   const otherDeviceGroups = useMemo(() => {
     const startMs = startDateTime ? getNormalizedDate(startDateTime).getTime() : null;
     const endMs = endDateTime ? getNormalizedDate(endDateTime).getTime() + 59999 : null;
@@ -1033,6 +1206,7 @@ export default function AssetMap({
     devices.forEach((item: any) => {
       const tid = String(item?.terminal_id || '').trim();
       if (!tid || tid === String(targetTerminal || '').trim()) return;
+      if (isRepeaterDevice(tid, item)) return;
 
       const lat = parseFloat(item.latitude);
       const lng = parseFloat(item.longitude);
@@ -1094,7 +1268,6 @@ export default function AssetMap({
     }
   };
 
-  // Render selected other device ID(s)' waypoints on map with hover tooltips
   useEffect(() => {
     if (!isClient) return;
     const otherGroup = otherDevicesLayerGroupRef.current;
@@ -1231,13 +1404,6 @@ export default function AssetMap({
     });
   }, [isClient, showOtherDevices, activeOtherDeviceGroups]);
 
-  const allTerminalLogs = useMemo(() => {
-    return devices
-      .filter((item: any) => String(item.terminal_id).trim() === String(targetTerminal).trim())
-      .sort((a: any, b: any) => getGpsSortTime(a) - getGpsSortTime(b));
-  }, [devices, targetTerminal]);
-
-  // Date-range filtered logs (used for Reason 0-7 counts and base list)
   const dateFilteredLogs = useMemo(() => {
     const startMs = startDateTime ? getNormalizedDate(startDateTime).getTime() : null;
     const endMs = endDateTime ? getNormalizedDate(endDateTime).getTime() + 59999 : null;
@@ -1250,7 +1416,6 @@ export default function AssetMap({
     });
   }, [allTerminalLogs, startDateTime, endDateTime]);
 
-  // Count of waypoints per Reason 0-7 within current date range
   const reasonCounts = useMemo(() => {
     const counts: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0 };
     dateFilteredLogs.forEach((log: any) => {
@@ -1264,7 +1429,6 @@ export default function AssetMap({
     return counts;
   }, [dateFilteredLogs]);
 
-  // Filtered waypoints based on Date & Time Filter + Selected Reason (0-7)
   const terminalLogs = useMemo(() => {
     if (selectedReason === null) return dateFilteredLogs;
     return dateFilteredLogs.filter((log: any) => {
@@ -1285,7 +1449,6 @@ export default function AssetMap({
     });
   }, [terminalLogs, activePolygonRing]);
 
-  // Publish MQTT alarm payload when the latest coordinate transitions outside/inside the active zone
   useEffect(() => {
     if (!targetTerminal || activePolygonRing.length < 3 || terminalLogs.length === 0) return;
 
@@ -1334,7 +1497,6 @@ export default function AssetMap({
     });
   }, [terminalLogs]);
 
-  // Point chart payload gaps (previous payload vs current payload)
   const payloadTimeGaps = useMemo(() => {
     return terminalLogs.map((log: any, idx: number) => {
       const prevLog = idx > 0 ? terminalLogs[idx - 1] : null;
@@ -1342,7 +1504,6 @@ export default function AssetMap({
     });
   }, [terminalLogs]);
 
-  // Point chart data (same as before)
   const gapChartData = useMemo(() => {
     if (terminalLogs.length < 2) return null;
 
@@ -1777,7 +1938,6 @@ export default function AssetMap({
     }
   };
 
-  // Mobile fullscreen: uses native Fullscreen API when supported, else CSS fixed 100dvh fallback
   const handleToggleFullscreen = async () => {
     const wrapper = mapWrapperRef.current as any;
     const doc = document as any;
@@ -1791,7 +1951,7 @@ export default function AssetMap({
           await wrapper.webkitRequestFullscreen();
         }
       } catch {
-        // Mobile Safari / restricted webviews fall back cleanly to CSS fixed fullscreen
+        // Fallback to CSS fixed fullscreen
       }
     } else {
       setIsFullscreen(false);
@@ -1802,7 +1962,7 @@ export default function AssetMap({
           await doc.webkitExitFullscreen();
         }
       } catch {
-        // Already exited or not in native fullscreen
+        // Already exited
       }
     }
 
@@ -1878,7 +2038,7 @@ export default function AssetMap({
         try {
           ctx.drawImage(img, x, y, w, h);
         } catch {
-          // Skip tainted tile if CORS blocks canvas read
+          // Skip tainted tile
         }
       }
 
@@ -1897,6 +2057,30 @@ export default function AssetMap({
         ctx.fill();
         ctx.stroke();
         ctx.restore();
+      }
+
+      if (showRepeaters && matchingRepeaters.length > 0) {
+        matchingRepeaters.forEach((rep) => {
+          const pt = map.latLngToContainerPoint([
+            parseFloat(rep.log.latitude),
+            parseFloat(rep.log.longitude),
+          ]);
+          ctx.save();
+          ctx.translate(pt.x, pt.y);
+          ctx.rotate(Math.PI / 4);
+          ctx.fillStyle = '#f59e0b';
+          ctx.fillRect(-11, -11, 22, 22);
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = '#ffffff';
+          ctx.strokeRect(-11, -11, 22, 22);
+          ctx.restore();
+
+          ctx.fillStyle = '#0f172a';
+          ctx.font = 'bold 11px monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('R', pt.x, pt.y);
+        });
       }
 
       if (showOtherDevices && activeOtherDeviceGroups.length > 0) {
@@ -2294,6 +2478,11 @@ export default function AssetMap({
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-muted-foreground px-1">
           <div className="flex flex-wrap items-center gap-2">
             <span>Waypoint:</span>
+            {activeNodeChannel && (
+              <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30">
+                CH: {activeNodeChannel}
+              </span>
+            )}
             {activePolygon && (
               <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
                 Zone: {activePolygon.name}
@@ -2492,7 +2681,7 @@ export default function AssetMap({
         </div>
       </div>
 
-      {/* Point Chart Box (Synced slide & hover with Waypoint Box, all filtered gaps) */}
+      {/* Point Chart Box */}
       {gapChartData && gapChartData.points.length > 0 && (() => {
         const { points, unitLabel, latestLabel } = gapChartData;
         const values = points.map((p) => p.numericVal);
@@ -2740,7 +2929,6 @@ export default function AssetMap({
               )}
             </div>
 
-            {/* Reason 0–7 Selector Bar on Map */}
             <div className="flex flex-wrap items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-950/60 hover:bg-slate-950/75 text-white border border-white/15 backdrop-blur-md shadow-lg text-xs transition-colors w-fit">
               <span className="font-mono text-[11px] font-semibold text-white mr-0.5">
                 Reason:
@@ -2820,6 +3008,26 @@ export default function AssetMap({
         </div>
 
         <div className="absolute bottom-4 left-4 z-[20] flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowRepeaters((prev) => !prev)}
+            disabled={matchingRepeaters.length === 0}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-lg shadow-lg border text-xs font-medium transition-all backdrop-blur cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+              showRepeaters
+                ? 'bg-amber-500/95 hover:bg-amber-500 text-slate-950 font-semibold border-amber-300/60'
+                : 'bg-slate-900/90 hover:bg-slate-900 text-white border-white/20'
+            }`}
+            title="Show or hide matching repeaters/routers on the map"
+          >
+            <FontAwesomeIcon
+              icon={faTowerBroadcast}
+              className={`h-3.5 w-3.5 ${showRepeaters ? 'text-slate-950' : 'text-amber-400'}`}
+            />
+            <span>
+              Repeaters ({matchingRepeaters.length})
+            </span>
+          </button>
+
           <button
             type="button"
             onClick={() => setShowOtherDevices((prev) => !prev)}
