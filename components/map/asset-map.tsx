@@ -1068,7 +1068,6 @@ export default function AssetMap({
     return getDeviceChannel(targetTerminal, latestNodeLog);
   }, [targetTerminal, isActiveDeviceMeshtastic, allTerminalLogs, registeredDevices]);
 
-  // Latest payload for each repeater/router matching the active Meshtastic node's channel
   const matchingRepeaters = useMemo(() => {
     if (!isActiveDeviceMeshtastic || !activeNodeChannel) return [];
 
@@ -1089,8 +1088,10 @@ export default function AssetMap({
       }
     });
 
-    // Collect latest coordinates of non-repeater nodes on the same channel to compute max radius
-    const latestByNode = new Map<string, { terminalId: string; name: string; lat: number; lng: number }>();
+    const latestByNode = new Map<
+      string,
+      { terminalId: string; name: string; lat: number; lng: number; timeMs: number }
+    >();
 
     devices.forEach((item: any) => {
       const tid = String(item?.terminal_id || '').trim();
@@ -1102,16 +1103,15 @@ export default function AssetMap({
       const lng = parseFloat(item.longitude);
       if (isNaN(lat) || isNaN(lng)) return;
 
+      const tMs = getGpsSortTime(item);
       const prev = latestByNode.get(tid);
-      const existingLog = prev
-        ? devices.find((d: any) => String(d.terminal_id).trim() === tid && getGpsSortTime(d) === getGpsSortTime(prev))
-        : null;
-      if (!existingLog || getGpsSortTime(item) >= getGpsSortTime(existingLog)) {
+      if (!prev || tMs >= prev.timeMs) {
         latestByNode.set(tid, {
           terminalId: tid,
           name: getDeviceName(tid),
           lat,
           lng,
+          timeMs: tMs,
         });
       }
     });
@@ -1162,7 +1162,6 @@ export default function AssetMap({
     return matchingRepeaters[matchingRepeaters.length - 1];
   }, [matchingRepeaters]);
 
-  // Render matching repeater markers & max-range radius circles on top of all layers
   useEffect(() => {
     if (!isClient) return;
     const repeaterGroup = repeaterLayerGroupRef.current;
@@ -2140,6 +2139,7 @@ export default function AssetMap({
 
     setIsExportingImage(true);
     try {
+      const L = await import('leaflet');
       const rect = container.getBoundingClientRect();
       const width = Math.max(1, Math.round(rect.width));
       const height = Math.max(1, Math.round(rect.height));
@@ -2198,7 +2198,7 @@ export default function AssetMap({
           if (pts.length > 1) {
             ctx.save();
             ctx.beginPath();
-            pts.forEach((p, idx) => {
+            pts.forEach((p: any, idx: number) => {
               if (idx === 0) ctx.moveTo(p.x, p.y);
               else ctx.lineTo(p.x, p.y);
             });
@@ -2208,7 +2208,7 @@ export default function AssetMap({
             ctx.stroke();
             ctx.restore();
           }
-          pts.forEach((p, idx) => {
+          pts.forEach((p: any, idx: number) => {
             ctx.beginPath();
             ctx.arc(p.x, p.y, 10, 0, Math.PI * 2);
             ctx.fillStyle = group.color;
@@ -2237,7 +2237,7 @@ export default function AssetMap({
 
         ctx.save();
         ctx.beginPath();
-        points.forEach((p, idx) => {
+        points.forEach((p: any, idx: number) => {
           if (idx === 0) ctx.moveTo(p.x, p.y);
           else ctx.lineTo(p.x, p.y);
         });
@@ -2247,7 +2247,7 @@ export default function AssetMap({
         ctx.stroke();
         ctx.restore();
 
-        points.forEach((p, idx) => {
+        points.forEach((p: any, idx: number) => {
           const isLatest = idx === points.length - 1;
           const badgeColor = p.isOutside
             ? '#ef4444'
