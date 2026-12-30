@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import mysql from 'mysql2/promise';
 import mqtt from 'mqtt';
 
@@ -187,6 +187,60 @@ function formatToMytSqlString(ms: number) {
   })
     .format(date)
     .replace(/(\d{2})\/(\d{2})\/(\d{4}), (\d{2}):(\d{2}):(\d{2})/, '$3-$2-$1 $4:$5:$6');
+}
+
+export async function GET(request: NextRequest) {
+  try {
+    const { searchParams } = request.nextUrl;
+    const terminalId = searchParams.get('terminal_id')?.trim();
+    const rawLimit = Number(searchParams.get('limit') || '200');
+    const limit = Number.isFinite(rawLimit)
+      ? Math.min(Math.max(Math.trunc(rawLimit), 1), 1000)
+      : 200;
+
+    let sql = `
+      SELECT
+        id,
+        terminal_id,
+        latitude,
+        longitude,
+        elevation,
+        temperature,
+        battery_voltage,
+        reason,
+        reason_description,
+        address,
+        recorded_at,
+        timestamp_my
+      FROM ${TABLE_NAME}
+    `;
+    const params: any[] = [];
+
+    if (terminalId) {
+      sql += ` WHERE terminal_id = ?`;
+      params.push(terminalId);
+    }
+
+    sql += ` ORDER BY COALESCE(recorded_at, timestamp_my) DESC, id DESC LIMIT ?`;
+    params.push(limit);
+
+    const [rows]: any = await pool.query(sql, params);
+
+    return NextResponse.json(
+      {
+        status: 'success',
+        count: Array.isArray(rows) ? rows.length : 0,
+        data: Array.isArray(rows) ? rows : [],
+      },
+      { status: 200 }
+    );
+  } catch (error) {
+    console.error('Meshtastic GPS fetch error:', error);
+    return NextResponse.json(
+      { status: 'error', message: 'Internal Server Error' },
+      { status: 500 }
+    );
+  }
 }
 
 export async function POST(request: Request) {
